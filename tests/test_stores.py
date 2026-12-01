@@ -1,9 +1,12 @@
 from pathlib import Path
 import errno
+import io
 import shutil
 import stat
+import tempfile
 import threading
 import time
+import zipfile
 
 from simplezarr.stores import (
     BaseStore,
@@ -12,11 +15,14 @@ from simplezarr.stores import (
     ListableStore,
     SlowStore,
     SftpStore,
+    ZipStore,
+    ZipDirStore,
     RetryStore,
 )
 from simplezarr.stores import _map_sftp_error
 from simplezarr.stores import check_key, check_prefix
 from simplezarr.stores import MemoryStore, LocalStore, WrapperStore
+from simplezarr.nodes import open_zarr, ZarrGroup, ZarrArray
 
 import pytest
 import numpy as np
@@ -36,6 +42,10 @@ STORE = {
 
 test_dir1 = Path(__file__).absolute().parent / "test-data"
 
+# A separate directory for zip test artifacts, so that they don't show up
+# in the LocalStore conformance tests (which list test_dir1)
+zip_tmp_dir = Path(tempfile.mkdtemp(prefix="simplezarr-zip-tests-"))
+
 
 def setup_module():
     shutil.rmtree(test_dir1, ignore_errors=True)
@@ -47,6 +57,7 @@ def setup_module():
 
 def teardown_module():
     shutil.rmtree(test_dir1)
+    shutil.rmtree(zip_tmp_dir, ignore_errors=True)
 
 
 # %%%%% Define classes that minimally extend the base classes so they can be tested easily
@@ -138,9 +149,10 @@ class RetryStoreTestable(RetryStore):
 
 
 class FakeSftpAttr:
-    def __init__(self, filename, st_mode):
+    def __init__(self, filename, st_mode, st_size=0):
         self.filename = filename
         self.st_mode = st_mode
+        self.st_size = st_size
 
 
 class FakeSftpFile:
@@ -233,7 +245,7 @@ class FakeSftpClient:
 
     def stat(self, path):
         if path in self._files:
-            return FakeSftpAttr(path, stat.S_IFREG | 0o644)
+            return FakeSftpAttr(path, stat.S_IFREG | 0o644, len(self._files[path]))
         if self._is_dir(path):
             return FakeSftpAttr(path, stat.S_IFDIR | 0o755)
         raise OSError(errno.ENOENT, "No such file", path)
@@ -259,6 +271,25 @@ class FakeSftpClient:
 class SftpStoreTestable(SftpStore):
     def __init__(self):
         super().__init__("", "/", sftp_client=FakeSftpClient(STORE))
+
+
+def _zip_bytes(fields: dict, root_folder: str | None = None) -> bytes:
+    # Create a zip file (in memory) with the given fields as entries
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for key, value in fields.items():
+            name = f"{root_folder}/{key}" if root_folder else key
+            zf.writestr(name, value)
+    return buffer.getvalue()
+
+
+class ZipStoreTestable(ZipStore):
+    def __init__(self):
+        zip_path = zip_tmp_dir / "store.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+            for k, v in STORE.items():
+                zf.writestr(k, v)
+        super().__init__(zip_path)
 
 
 class FlakySftpClient(FakeSftpClient):
@@ -346,6 +377,7 @@ store_classes = [
     MemoryStoreTestable,
     LocalStoreTestable,
     SftpStoreTestable,
+    ZipStoreTestable,
     WrapperStoreTestable,
     SlowStoreTestable,
     RetryStoreTestable,
@@ -764,6 +796,224 @@ def _first_channel(store):
 def test_wrapper_store():
     store = WrapperStoreTestable()
     assert isinstance(store.sub, BaseStore)
+
+
+# %%%%% ZipStore and ZipDirStore
+
+
+def test_zip_store_paths():
+    # A zip can be given as a path, or as a key in a store
+    zip_path = zip_tmp_dir / "store_a.zip"
+    zip_path.write_bytes(_zip_bytes(STORE))
+
+    for store in (
+        ZipStore(zip_path),
+        ZipStore(str(zip_path)),
+        ZipStore(LocalStore(zip_tmp_dir), "store_a.zip"),
+    ):
+        assert store.list() == sorted(STORE.keys())
+        assert store.get("foo") == b"hi foo"
+        assert store.get_partial_values([("dir2/index", 3, 2), ("foo", 0, None)]) == [
+            b"in",
+            b"hi foo",
+        ]
+        assert store.list_dir("/") == ["bar", "dir1/", "dir2/", "foo"]
+        assert store.list_prefix("dir2/") == ["dir2/index", "dir2/sub/bar", "dir2/sub/foo"]
+        with pytest.raises(FileNotFoundError):
+            store.get("doesnotexist")
+        with pytest.raises(FileNotFoundError):
+            store.get("foo/nonsense")
+        assert "zip" in repr(store).lower()
+        store.close()
+
+    # Bad usage
+    with pytest.raises(TypeError):
+        ZipStore(zip_path, "store_a.zip")
+    with pytest.raises(TypeError):
+        ZipStore(MemoryStore())
+    with pytest.raises(FileNotFoundError):
+        ZipStore(LocalStore(zip_tmp_dir), "doesnotexist.zip")
+
+    # A file that is not a zip file
+    import zipfile as _zipfile
+
+    not_a_zip = zip_tmp_dir / "not_a_zip.zip"
+    not_a_zip.write_bytes(b"this is not a zip file")
+    with pytest.raises(_zipfile.BadZipFile):
+        ZipStore(not_a_zip)
+
+
+def test_zip_store_over_stores():
+    # The zip can live in any readable store, and is read with byte-range
+    # requests (via get_partial_values), not by downloading it as a whole
+    blob = _zip_bytes(STORE)
+
+    class CountingStore(MemoryStore):
+        # Note: partial reads are implemented directly on the dict, like a
+        # real remote store would (MemoryStore's default fetches the full key)
+        def __init__(self, fields=None):
+            self.gets = 0
+            self.partial_gets = 0
+            super().__init__(fields)
+
+        def _get(self, key):
+            self.gets += 1
+            return super()._get(key)
+
+        def _get_partial_values(self, key_ranges):
+            self.partial_gets += 1
+            result = []
+            for key, i1, length in key_ranges:
+                i2 = None if length is None else i1 + length
+                result.append(self._dict[key][i1:i2])
+            return result
+
+    # Over a store that has a size() method
+    sub = CountingStore({"data.zip": blob})
+    store = ZipStore(sub, "data.zip")
+    assert store.list() == sorted(STORE.keys())
+    assert store.get("dir2/sub/foo") == b"hi foo"
+    assert store.get_partial_values([("dir2/index", 3, 2)]) == [b"in"]
+    assert sub.gets == 0  # never the whole zip file
+    assert sub.partial_gets > 0
+    store.close()
+
+    # A store without a size() method is not supported (a clear error,
+    # rather than e.g. slowly probing the size)
+    class NoSizeStore(MemoryStore):
+        size = None  # hide the inherited size() method
+
+    with pytest.raises(TypeError, match="size"):
+        ZipStore(NoSizeStore({"data.zip": blob}), "data.zip")
+
+    # Over an SFTP store (fake client), i.e. a zip on a remote server
+    sftp = SftpStore("", "/", sftp_client=FakeSftpClient({"data.zip": blob}))
+    store3 = ZipStore(sftp, "data.zip")
+    assert store3.list() == sorted(STORE.keys())
+    assert store3.get("dir2/sub/foo") == b"hi foo"
+    assert store3.get_partial_values([("dir2/index", 3, 2)]) == [b"in"]
+    store3.close()
+
+    # Size lookups work on the underlying stores too
+    assert MemoryStore({"foo": b"hi"}).size("foo") == 2
+    assert LocalStore(zip_tmp_dir).size("store_a.zip") == len(blob)
+    with pytest.raises(FileNotFoundError):
+        LocalStore(zip_tmp_dir).size("doesnotexist")
+    assert sftp.size("data.zip") == len(blob)
+    with pytest.raises(FileNotFoundError):
+        sftp.size("doesnotexist.zip")
+
+
+def test_zip_store_zip64():
+    # More than 65535 entries requires zip64, which zipfile supports
+    zip_path = zip_tmp_dir / "store64.zip"
+    n = 65_600
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for i in range(n):
+            zf.writestr(f"chunks/{i}", b"x")
+    store = ZipStore(zip_path)
+    assert len(store.list()) == n
+    assert store.get("chunks/6599") == b"x"
+    assert store.get("chunks/65599") == b"x"
+    store.close()
+
+
+def _zip_dir_fixture(root_folder=None):
+    # A small zarr in a directory, and the same zarr zipped into a dir of zips
+    zarr_dir = zip_tmp_dir / "zipdir_data" / "dataset.ome.zarr"
+    store = LocalStore(zarr_dir.parent)
+    ZarrGroup.create(store, "dataset.ome.zarr", attributes={"spam": "ham"})
+    ZarrArray.create(store, "dataset.ome.zarr/arr", (8, 6), "uint16", chunk_shape=(4, 3))
+    data = np.arange(12, dtype="uint16").reshape(4, 3)
+    open_zarr(store, "dataset.ome.zarr/arr").set_chunk_now((0, 0), data)
+
+    zip_dir = zip_tmp_dir / "zipdir"
+    zip_dir.mkdir(exist_ok=True)
+    zip_path = zip_dir / "dataset.ome.zarr.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for p in sorted(zarr_dir.rglob("*")):
+            if p.is_file():
+                arcname = p.relative_to(zarr_dir).as_posix()
+                if root_folder:
+                    arcname = f"{root_folder}/{arcname}"
+                zf.write(p, arcname)
+    return zip_dir, data
+
+
+@pytest.mark.parametrize("root_folder", [None, "dataset.ome.zarr"])
+def test_zip_dir_store(root_folder):
+    # A directory of zips, presented as a directory of zarr files. The
+    # .zip extension is kept (explicit), and both zips with a root folder
+    # and zips without are supported.
+    zip_dir, data = _zip_dir_fixture(root_folder)
+
+    store = ZipDirStore(LocalStore(zip_dir))
+    group = open_zarr(store, "dataset.ome.zarr.zip")
+    assert group.attributes == {"spam": "ham"}
+    arr = group["arr"]
+    assert arr.shape == (8, 6)
+    assert arr.chunk_shape == (4, 3)
+    np.testing.assert_array_equal(arr.get_chunk_now((0, 0)), data)
+    with pytest.raises(FileNotFoundError):
+        store.get("dataset.ome.zarr.zip/doesnotexist")
+
+    # The zip is presented as a directory, not as a file
+    assert store.list_dir("/") == ["dataset.ome.zarr.zip/"]
+    with pytest.raises(FileNotFoundError):
+        store.get("dataset.ome.zarr.zip")  # it is a directory, not a value
+    keys = store.list_prefix("dataset.ome.zarr.zip/")
+    assert "dataset.ome.zarr.zip/zarr.json" in keys
+    assert "dataset.ome.zarr.zip/arr/zarr.json" in keys
+    assert store.list_dir("dataset.ome.zarr.zip/") == [
+        "dataset.ome.zarr.zip/arr/",
+        "dataset.ome.zarr.zip/zarr.json",
+    ]
+    store.close()
+
+
+def test_zip_dir_store_mixed_and_nested():
+    # Zips mix with plain files/dirs, and can be nested in directories
+    zip_dir, _data = _zip_dir_fixture()
+    store = ZipDirStore(LocalStore(zip_dir))
+
+    # A plain zarr in the same directory
+    plain_dir = zip_dir / "plain.ome.zarr"
+    ZarrGroup.create(LocalStore(plain_dir.parent), "plain.ome.zarr")
+    ZarrArray.create(LocalStore(plain_dir.parent), "plain.ome.zarr/arr", (6, 4), "uint8")
+
+    # A zip nested in a subdirectory
+    sub_dir = zip_dir / "sub"
+    sub_dir.mkdir(exist_ok=True)
+    shutil.copy(zip_dir / "dataset.ome.zarr.zip", sub_dir / "copy.ome.zarr.zip")
+
+    assert [c.name for c in open_zarr(store, "dataset.ome.zarr.zip").children] == ["arr"]
+    assert open_zarr(store, "plain.ome.zarr")["arr"].shape == (6, 4)
+    nested = open_zarr(store, "sub/copy.ome.zarr.zip")
+    assert [c.name for c in nested.children] == ["arr"]
+
+    assert sorted(store.list_dir("/")) == sorted(
+        [
+            "dataset.ome.zarr.zip/",
+            "plain.ome.zarr/",
+            "sub/",
+        ]
+    )
+    assert store.list_dir("sub/") == ["sub/copy.ome.zarr.zip/"]
+    store.close()
+
+
+def test_zip_dir_store_over_sftp():
+    # A directory of zips on a remote server, read via byte-range requests
+    zip_dir, data = _zip_dir_fixture()
+    blob = (zip_dir / "dataset.ome.zarr.zip").read_bytes()
+
+    sftp_store = SftpStore(
+        "", "/", sftp_client=FakeSftpClient({"dataset.ome.zarr.zip": blob})
+    )
+    store = ZipDirStore(sftp_store)
+    group = open_zarr(store, "dataset.ome.zarr.zip")
+    np.testing.assert_array_equal(group["arr"].get_chunk_now((0, 0)), data)
+    store.close()
 
 
 # %%%%% More specific tests
