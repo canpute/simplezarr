@@ -818,7 +818,11 @@ def test_zip_store_paths():
             b"hi foo",
         ]
         assert store.list_dir("/") == ["bar", "dir1/", "dir2/", "foo"]
-        assert store.list_prefix("dir2/") == ["dir2/index", "dir2/sub/bar", "dir2/sub/foo"]
+        assert store.list_prefix("dir2/") == [
+            "dir2/index",
+            "dir2/sub/bar",
+            "dir2/sub/foo",
+        ]
         with pytest.raises(FileNotFoundError):
             store.get("doesnotexist")
         with pytest.raises(FileNotFoundError):
@@ -923,7 +927,9 @@ def _zip_dir_fixture(root_folder=None):
     zarr_dir = zip_tmp_dir / "zipdir_data" / "dataset.ome.zarr"
     store = LocalStore(zarr_dir.parent)
     ZarrGroup.create(store, "dataset.ome.zarr", attributes={"spam": "ham"})
-    ZarrArray.create(store, "dataset.ome.zarr/arr", (8, 6), "uint16", chunk_shape=(4, 3))
+    ZarrArray.create(
+        store, "dataset.ome.zarr/arr", (8, 6), "uint16", chunk_shape=(4, 3)
+    )
     data = np.arange(12, dtype="uint16").reshape(4, 3)
     open_zarr(store, "dataset.ome.zarr/arr").set_chunk_now((0, 0), data)
 
@@ -979,14 +985,18 @@ def test_zip_dir_store_mixed_and_nested():
     # A plain zarr in the same directory
     plain_dir = zip_dir / "plain.ome.zarr"
     ZarrGroup.create(LocalStore(plain_dir.parent), "plain.ome.zarr")
-    ZarrArray.create(LocalStore(plain_dir.parent), "plain.ome.zarr/arr", (6, 4), "uint8")
+    ZarrArray.create(
+        LocalStore(plain_dir.parent), "plain.ome.zarr/arr", (6, 4), "uint8"
+    )
 
     # A zip nested in a subdirectory
     sub_dir = zip_dir / "sub"
     sub_dir.mkdir(exist_ok=True)
     shutil.copy(zip_dir / "dataset.ome.zarr.zip", sub_dir / "copy.ome.zarr.zip")
 
-    assert [c.name for c in open_zarr(store, "dataset.ome.zarr.zip").children] == ["arr"]
+    assert [c.name for c in open_zarr(store, "dataset.ome.zarr.zip").children] == [
+        "arr"
+    ]
     assert open_zarr(store, "plain.ome.zarr")["arr"].shape == (6, 4)
     nested = open_zarr(store, "sub/copy.ome.zarr.zip")
     assert [c.name for c in nested.children] == ["arr"]
