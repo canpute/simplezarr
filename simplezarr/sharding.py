@@ -33,12 +33,14 @@ from __future__ import annotations
 
 import itertools
 import logging
+import threading
 from collections import deque
+from concurrent.futures import Future
 
 import numpy as np
 
 from .codecs import ArrayType, _encode_with_codecs, decode_bytes, encode_array
-from .misc import executor
+from .misc import ZarrFuture, executor
 
 
 __all__ = [
@@ -339,6 +341,74 @@ def build_sharding_codec(
 
 # %%%%% Buffer for sequential writing
 
+
+def _write_shard_job(array, path, shard_index, encoded_chunks, fill_chunks, merge_with_existing):
+    """Executor job for ``ShardBuffer``: write one shard to the store.
+
+    If ``merge_with_existing`` is True, the buffered chunks are first merged
+    with the shard's existing content on disk (if any): the buffered chunks
+    take precedence, and fill-value chunks are erased.
+    """
+    if merge_with_existing:
+        try:
+            shard_bytes = array._store.get(path)
+        except FileNotFoundError:
+            shard_bytes = None
+        if shard_bytes is not None:
+            existing = parse_shard(
+                shard_bytes, array._sharding, array._chunks_per_shard
+            )
+            for local_index in fill_chunks:
+                existing.pop(local_index, None)
+            existing.update(encoded_chunks)
+            encoded_chunks = existing
+
+    shard = assemble_shard(encoded_chunks, array._sharding, array._chunks_per_shard)
+    if shard is None:
+        try:
+            array._store.erase(path)
+        except FileNotFoundError:
+            pass
+    else:
+        array._store.set(path, shard)
+
+    # Invalidate the cached index, so that subsequent reads are fresh
+    array._shard_index_cache.pop(shard_index, None)
+
+
+def _make_aggregate_future(futures: list[Future]) -> Future:
+    """Create a Future that resolves when all given futures are done.
+
+    If any of the given futures has an exception, the aggregate future
+    gets the first of those exceptions. Returns an already-resolved
+    future if the given list is empty.
+    """
+    aggregate = ZarrFuture("ShardBuffer flush")
+    if not futures:
+        aggregate.set_result(None)
+        return aggregate
+
+    state = [len(futures)]
+    lock = threading.Lock()
+
+    def _on_done(_fut):
+        with lock:
+            state[0] -= 1
+            is_last = state[0] == 0
+        if is_last:
+            for fut in futures:
+                err = fut.exception()
+                if err is not None:
+                    aggregate.set_exception(err)
+                    return
+            aggregate.set_result(None)
+
+    for fut in futures:
+        fut.add_done_callback(_on_done)
+
+    return aggregate
+
+
 class ShardBuffer:
     """Buffer to efficiently write many chunks to a sharded ``ZarrArray``.
 
@@ -354,20 +424,24 @@ class ShardBuffer:
         buf = ShardBuffer(zarr_array)
         for index in ...:
             buf.add_chunk(index, data)
-        buf.flush()
+        buf.flush_now()
 
     Chunks that are all fill-value are not stored, but are marked as
     "handled" (like ``set_chunk_now()`` with ``check_empty=True``).
     Chunks that are not added at all keep whatever content the shard has
     on disk, if any (a shard is only written when it is complete, or on
-    ``flush()``; in the latter case existing shard content is merged).
+    ``flush_soon()`` / ``flush_now()``; in that case existing shard
+    content is merged).
 
     The shard writes are submitted to the executor, so they happen in
-    parallel. ``max_pending_nbytes`` (in bytes of encoded shard data, or
-    None for no limit) can be set to wait for pending writes when more
-    data is pending than that. Reading chunks from the array while
-    writes are pending is not guaranteed to see those writes; use
-    ``flush()`` first.
+    parallel; ``flush_soon()`` submits one job per shard, so multiple
+    shards are merged and written in parallel, and returns a Future that
+    resolves when all pending writes are done. ``flush_now()`` is the
+    blocking variant of the same. ``max_pending_nbytes`` (in bytes of
+    encoded shard data, or None for no limit) can be set to wait for
+    pending writes when more data is pending than that. Reading chunks
+    from the array while writes are pending is not guaranteed to see
+    those writes; use ``flush_now()`` first.
     """
 
     def __init__(self, zarr_array):
@@ -437,10 +511,30 @@ class ShardBuffer:
         # Write the shard when all its chunks are added
         self._chunk_counts[shard_index] += 1
         if self._chunk_counts[shard_index] == self._nchunks_in_shard(shard_index):
-            self._write_shard(shard_index, merge_with_existing=False)
-            self._pop_shard(shard_index)
+            self._submit_write(shard_index, merge_with_existing=False)
 
-    def flush(self) -> None:
+    def flush_soon(self) -> Future:
+        """Start writing the shards that are not complete, and return a Future.
+
+        The buffered chunks are merged with the shard's existing content
+        on disk (if any): chunks that were added to the buffer take
+        precedence, and fill-value chunks are erased. Each shard is
+        submitted to the executor as a single job, so the shards are
+        flushed in parallel.
+
+        The returned Future resolves when all this buffer's pending
+        shard writes have finished (including writes submitted earlier,
+        when shards became complete), holding the first error, if any.
+        """
+        for shard_index in list(self._encoded_chunks.keys()):
+            if self._encoded_chunks[shard_index] or self._fill_chunks[shard_index]:
+                self._submit_write(shard_index, merge_with_existing=True)
+            else:
+                self._pop_shard(shard_index)
+
+        return _make_aggregate_future([fut for fut, _ in self._pending])
+
+    def flush_now(self) -> None:
         """Write the shards that are not complete, and wait for all writes.
 
         The buffered chunks are merged with the shard's existing content
@@ -449,16 +543,7 @@ class ShardBuffer:
         waits until all submitted shard writes have finished, raising an
         error if any of them failed.
         """
-        for shard_index in list(self._encoded_chunks.keys()):
-            encoded_chunks = self._encoded_chunks[shard_index]
-            fill_chunks = self._fill_chunks[shard_index]
-            if encoded_chunks or fill_chunks:
-                self._write_shard(shard_index, merge_with_existing=True)
-            self._pop_shard(shard_index)
-        while self._pending:
-            fut, nbytes = self._pending.popleft()
-            self.pending_nbytes -= nbytes
-            fut.result()
+        self.flush_soon().result()
 
     def _pop_shard(self, shard_index) -> None:
         self._encoded_chunks.pop(shard_index, None)
@@ -478,50 +563,35 @@ class ShardBuffer:
             n *= min(chunks_per_shard[i], grid_shape[i] - shard_i * chunks_per_shard[i])
         return n
 
-    def _write_shard(self, shard_index, merge_with_existing) -> None:
-        """Assemble the shard and submit the write to the executor."""
+    def _submit_write(self, shard_index, merge_with_existing) -> None:
+        """Submit the write of one shard to the executor, and pop it from the buffer.
+
+        The whole job (optional merge with the existing shard, assembly, and
+        write) runs in the executor, one job per shard, so multiple shards
+        are written in parallel. The size of the shard after assembly is not
+        yet known, so the buffered bytes are used as an estimate for the
+        backpressure.
+        """
         array = self._array
-        encoded_chunks = self._encoded_chunks[shard_index]
-        fill_chunks = self._fill_chunks[shard_index]
-        path = array._chunk_path(shard_index)
-
-        # Merge with the existing shard, if requested
-        if merge_with_existing:
-            try:
-                shard_bytes = array._store.get(path)
-            except FileNotFoundError:
-                shard_bytes = None
-            if shard_bytes is not None:
-                existing = parse_shard(
-                    shard_bytes, array._sharding, array._chunks_per_shard
-                )
-                for local_index in fill_chunks:
-                    existing.pop(local_index, None)
-                existing.update(encoded_chunks)
-                encoded_chunks = existing
-
-        # Submit the write (or the erase, if there is nothing to store)
-        shard = assemble_shard(
-            encoded_chunks, array._sharding, array._chunks_per_shard
+        encoded_chunks = self._encoded_chunks.pop(shard_index)
+        fill_chunks = self._fill_chunks.pop(shard_index)
+        self._chunk_counts.pop(shard_index, None)
+        fut = executor.submit(
+            _write_shard_job,
+            array,
+            array._chunk_path(shard_index),
+            shard_index,
+            encoded_chunks,
+            fill_chunks,
+            merge_with_existing,
         )
-        if shard is None:
-            try:
-                array._store.erase(path)
-            except FileNotFoundError:
-                pass
-            array._shard_index_cache.pop(shard_index, None)
-        else:
+        nbytes = sum(len(encoded) for encoded in encoded_chunks.values())
+        self._add_pending(fut, nbytes)
 
-            def _write_job():
-                array._store.set(path, shard)
-                # Invalidate the cached index, so that subsequent reads are fresh
-                array._shard_index_cache.pop(shard_index, None)
-
-            fut = executor.submit(_write_job)
-            self._pending.append((fut, len(shard)))
-            self.pending_nbytes += len(shard)
-
-        # Apply backpressure, if enabled
+    def _add_pending(self, fut, nbytes) -> None:
+        """Register a pending shard write, and apply backpressure if enabled."""
+        self._pending.append((fut, nbytes))
+        self.pending_nbytes += nbytes
         while (
             self.max_pending_nbytes is not None
             and self.pending_nbytes > self.max_pending_nbytes

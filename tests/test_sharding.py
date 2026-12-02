@@ -560,7 +560,7 @@ def test_shard_buffer_writes_complete_shards():
         for j in range(2):
             buf.add_chunk((i, j), data[i * 2 : i * 2 + 2, j * 2 : j * 2 + 2])
 
-    buf.flush()  # the writes are submitted to the executor, so wait for them
+    buf.flush_now()  # the writes are submitted to the executor, so wait for them
     assert "arr/c/0/0" in store.dict  # written, even though the shard was complete
     got = np.concatenate(
         [np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1) for i in range(2)],
@@ -579,7 +579,7 @@ def test_shard_buffer_flush_partial():
     # Add only part of a shard, and flush
     buf.add_chunk((0, 0), np.full((2, 2), 1, "uint16"))
     buf.add_chunk((0, 1), np.full((2, 2), 2, "uint16"))
-    buf.flush()
+    buf.flush_now()
 
     # The other chunks of the shard are missing
     assert np.array_equal(arr.get_chunk_now((0, 0)), np.full((2, 2), 1, "uint16"))
@@ -589,7 +589,7 @@ def test_shard_buffer_flush_partial():
     # A second round: flush merges with the existing shard content
     buf2 = ShardBuffer(arr)
     buf2.add_chunk((1, 0), np.full((2, 2), 3, "uint16"))
-    buf2.flush()
+    buf2.flush_now()
     assert np.array_equal(arr.get_chunk_now((0, 0)), np.full((2, 2), 1, "uint16"))
     assert np.array_equal(arr.get_chunk_now((1, 0)), np.full((2, 2), 3, "uint16"))
 
@@ -606,18 +606,18 @@ def test_shard_buffer_fill_value_chunks():
     buf.add_chunk((0, 1), np.zeros((2, 2), "uint16"))
     buf.add_chunk((1, 0), np.zeros((2, 2), "uint16"))
     buf.add_chunk((1, 1), np.zeros((2, 2), "uint16"))
-    buf.flush()
+    buf.flush_now()
     assert "arr/c/0/0" not in store.dict
 
     # A fill-value chunk erases existing content (via the merge on flush)
     buf2 = ShardBuffer(arr)
     buf2.add_chunk((0, 0), np.full((2, 2), 7, "uint16"))
-    buf2.flush()
+    buf2.flush_now()
     assert np.array_equal(arr.get_chunk_now((0, 0)), np.full((2, 2), 7, "uint16"))
 
     buf3 = ShardBuffer(arr)
     buf3.add_chunk((0, 0), np.zeros((2, 2), "uint16"))
-    buf3.flush()
+    buf3.flush_now()
     assert arr.get_chunk_now((0, 0), none_if_missing=True) is None
 
 
@@ -636,7 +636,7 @@ def test_shard_buffer_backpressure():
         # Shard (0, j) is complete after 2 chunks; its write must be done by now
         if i == 1:
             assert not buf._pending
-    buf.flush()
+    buf.flush_now()
 
     got = np.concatenate(
         [np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1) for i in range(2)],
@@ -671,3 +671,103 @@ def test_shard_buffer_errors():
     # Not a ZarrArray at all
     with pytest.raises(TypeError):
         ShardBuffer("not an array")
+
+
+def test_shard_buffer_flush_soon():
+    from simplezarr import ShardBuffer
+
+    store = MemoryStore()
+    _, arr = _make_sharded_array(store)
+
+    # Buffer part of two shards
+    buf = ShardBuffer(arr)
+    buf.add_chunk((0, 0), np.full((2, 2), 1, "uint16"))  # shard (0, 0)
+    buf.add_chunk((3, 3), np.full((2, 2), 2, "uint16"))  # shard (1, 1)
+
+    # flush_soon submits the writes without waiting, and returns a Future
+    fut = buf.flush_soon()
+    assert not buf._encoded_chunks  # the buffer is emptied
+    assert len(buf._pending) == 2  # two shard writes are pending
+
+    # The returned Future resolves when the pending writes are done
+    fut.result()
+    assert np.array_equal(arr.get_chunk_now((0, 0)), np.full((2, 2), 1, "uint16"))
+    assert np.array_equal(arr.get_chunk_now((3, 3)), np.full((2, 2), 2, "uint16"))
+
+    # A second flush_soon (with nothing new) returns an already-resolved Future
+    fut2 = buf.flush_soon()
+    assert fut2.done() and fut2.exception() is None
+
+
+def test_shard_buffer_flush_error():
+    from simplezarr import ShardBuffer
+
+    class FailingStore(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.fail = False
+
+        def set(self, key, value):
+            if self.fail:
+                raise RuntimeError("write failed")
+            return super().set(key, value)
+
+    store = FailingStore()
+    _, arr = _make_sharded_array(store)
+    buf = ShardBuffer(arr)
+    buf.add_chunk((0, 0), np.full((2, 2), 1, "uint16"))
+    store.fail = True
+
+    # The error of a failing shard write is propagated via the Future
+    fut = buf.flush_soon()
+    with pytest.raises(RuntimeError, match="write failed"):
+        fut.result()
+    with pytest.raises(RuntimeError, match="write failed"):
+        buf.flush_now()
+
+
+def test_shard_buffer_flush_soon_parallel():
+    import threading
+    from simplezarr import ShardBuffer
+
+    class ParallelProbeStore(MemoryStore):
+        """A store whose first n reads must happen concurrently, or fail.
+
+        After the first n reads, all reads pass through. This verifies
+        that the flush of multiple shards happens in parallel, without
+        making assumptions about reads that may be sequential.
+        """
+
+        def __init__(self, n=2, timeout=10):
+            super().__init__()
+            self._n = n
+            self._timeout = timeout
+            self._count = 0
+            self._done = False
+            self._event = threading.Event()
+            self._lock = threading.Lock()
+
+        def _get(self, key):
+            with self._lock:
+                if not self._done:
+                    self._count += 1
+                    if self._count >= self._n:
+                        self._done = True
+                        self._event.set()
+            if not self._event.wait(self._timeout):
+                raise RuntimeError("The shard flushes did not happen in parallel.")
+            return super()._get(key)
+
+    store = ParallelProbeStore()
+    _, arr = _make_sharded_array(store)
+
+    # Buffer part of two shards; the flush merges them by reading the
+    # shards, and both reads must be in flight at the same time
+    buf = ShardBuffer(arr)
+    buf.add_chunk((0, 0), np.full((2, 2), 1, "uint16"))  # shard (0, 0)
+    buf.add_chunk((3, 3), np.full((2, 2), 2, "uint16"))  # shard (1, 1)
+    buf.flush_soon()
+    buf.flush_now()
+
+    assert np.array_equal(arr.get_chunk_now((0, 0)), np.full((2, 2), 1, "uint16"))
+    assert np.array_equal(arr.get_chunk_now((3, 3)), np.full((2, 2), 2, "uint16"))

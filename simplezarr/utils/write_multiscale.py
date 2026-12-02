@@ -476,11 +476,12 @@ def _write_simple_pyramid(src_array, new_arrays, zyx_ndim, method):
             fut = new_array[...].set_soon(data)
             futures.append(fut)
 
-    # Wait for all writing to finish
+    # Wait for all writing to finish. The shard buffers are flushed first,
+    # so all levels' shards are written in parallel, and their futures are
+    # waited for along with the other writes.
+    futures.extend(shard_buffer.flush_soon() for shard_buffer in shard_buffers)
     for fut in futures:
         fut.result()
-    for shard_buffer in shard_buffers:
-        shard_buffer.flush()
 
 
 def _write_large_pyramid(
@@ -618,13 +619,18 @@ def _write_large_pyramid(
                 data = new_data
                 slices = new_slices
 
-        # Wait for this step's writes to finish
+        # Wait for this step's writes to finish. The shard buffers are
+        # flushed first, so all shards are written in parallel, and their
+        # futures are waited for along with the other writes.
+        flush_futures = [
+            shard_buffer.flush_soon() for shard_buffer in shard_buffers.values()
+        ]
         while pending:
             fut, nbytes = pending.popleft()
             pending_nbytes -= nbytes
             fut.result()
-        for shard_buffer in shard_buffers.values():
-            shard_buffer.flush()
+        for fut in flush_futures:
+            fut.result()
 
         level += k
 
