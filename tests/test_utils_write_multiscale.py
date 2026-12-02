@@ -885,3 +885,147 @@ if __name__ == "__main__":
             func()
             print("done")
     print("all done")
+
+
+def test_write_multiscale_sharded():
+    for max_memory in [0, 1]:  # trigger simple and advanced alg, respectively
+        s = MemoryStore()
+
+        a = np.array([[1, 2, 3, 4, 5, 6, 7, 8]] * 8, np.float32)
+        write_ome_zarr_pyramid(
+            s,
+            "",
+            "yx",
+            PyramidData(a),
+            nlevels=3,
+            chunk_shape=2,
+            shard_shape=4,
+            max_memory=max_memory,
+        )
+
+        arr0 = open_zarr(s, "level0")
+        assert arr0.is_sharded
+        assert arr0.chunk_shape == (2, 2)
+        assert arr0.shard_shape == (4, 4)
+
+        # The chunks are stored in shards: 4 shard keys (2x2 shard grid)
+        # Note: the default chunk_path_separator of the pyramid writer is "."
+        shard_keys = {key for key in s.dict.keys() if key.startswith("level0/c.")}
+        assert shard_keys == {"level0/c.0.0", "level0/c.0.1", "level0/c.1.0", "level0/c.1.1"}
+
+        # The data is correct at all levels, for all algorithms
+        a0 = arr0[...].get_now()
+        a1 = open_zarr(s, "level1")[...].get_now()
+        a2 = open_zarr(s, "level2")[...].get_now()
+        assert np.all(a0 == a)
+        assert np.all(a1[0] == [1.5, 3.5, 5.5, 7.5])
+        assert np.all(a2[0] == [2.5, 6.5])
+
+        # Level 1 and 2 are single chunks; they are sharded too (a shard with 1 chunk)
+        arr1 = open_zarr(s, "level1")
+        assert arr1.is_sharded
+        assert arr1.chunk_shape == (2, 2)
+        assert arr1.shard_shape == (4, 4)
+
+
+def test_write_multiscale_sharded_uneven():
+    # Shape not a multiple of the chunk shape, and chunk shape not dividing the shard shape at edge
+    for max_memory in [0, 1]:
+        s = MemoryStore()
+
+        a = np.array([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]] * 11, np.float32)
+        write_ome_zarr_pyramid(
+            s,
+            "",
+            "yx",
+            PyramidData(a),
+            nlevels=3,
+            chunk_shape=2,
+            shard_shape=4,
+            max_memory=max_memory,
+        )
+
+        a0 = open_zarr(s, "level0")[...].get_now()
+        assert np.all(a0 == a)
+        a1 = open_zarr(s, "level1")[...].get_now()
+        assert a1.shape == (5, 5)
+        assert np.all(a1[0] == [1.5, 3.5, 5.5, 7.5, 9.5])
+
+
+def test_write_multiscale_sharded_3d():
+    for max_memory in [0, 1]:
+        s = MemoryStore()
+
+        a = np.arange(16 * 16 * 16, dtype=np.float32).reshape(16, 16, 16)
+        write_ome_zarr_pyramid(
+            s,
+            "",
+            "zyx",
+            PyramidData(a),
+            chunk_shape=2,
+            shard_shape=4,
+            max_memory=max_memory,
+        )
+
+        arr0 = open_zarr(s, "level0")
+        assert arr0.is_sharded
+        assert arr0.chunk_shape == (2, 2, 2)
+        assert arr0.shard_shape == (4, 4, 4)
+        assert arr0.shard_grid_shape == (4, 4, 4)
+        assert np.all(arr0[...].get_now() == a)
+
+        # The top level is a single chunk (and thus a single partial shard)
+        top_index = max(
+            int(k.split("/")[0][len("level") :])
+            for k in s.dict.keys()
+            if k.split("/")[0].startswith("level")
+        )
+        arr_top = open_zarr(s, f"level{top_index}")
+        assert arr_top.chunk_grid_shape == (1, 1, 1)
+
+
+def test_write_multiscale_sharded_validation():
+    s = MemoryStore()
+    a = np.zeros((8, 8), np.float32)
+    with pytest.raises(ValueError):
+        # shard_shape not a multiple of chunk_shape
+        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=3)
+    with pytest.raises(ValueError):
+        # shard_shape ndim mismatch
+        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=(4, 4, 4))
+    with pytest.raises(TypeError):
+        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape="4")
+
+
+def test_write_multiscale_sharded_metadata():
+    s = MemoryStore()
+    a = np.zeros((8, 8), np.float32)
+    write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=4, nlevels=2)
+
+    import json
+    meta = json.loads(s.get("level0/zarr.json").decode())
+    assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [4, 4]
+    assert len(meta["codecs"]) == 1
+    assert meta["codecs"][0]["name"] == "sharding_indexed"
+    assert meta["codecs"][0]["configuration"]["chunk_shape"] == [2, 2]
+
+
+def test_write_multiscale_sharded_interop_zarr_python():
+    zarr = pytest.importorskip("zarr")
+    from simplezarr import LocalStore
+    import tempfile
+    import os
+    import shutil
+
+    tmp = tempfile.mkdtemp()
+    try:
+        path = os.path.join(tmp, "test.zarr")
+        a = np.arange(64, dtype=np.float32).reshape(8, 8)
+        write_ome_zarr_pyramid(
+            LocalStore(path), "img", "yx", PyramidData(a), chunk_shape=2, shard_shape=4
+        )
+        za = zarr.open(os.path.join(path, "img"), mode="r")
+        assert np.array_equal(za["level0"][:], a)
+        assert np.array_equal(za["level1"][:], a.reshape(4, 2, 4, 2).mean(axis=(1, 3)))
+    finally:
+        shutil.rmtree(tmp)

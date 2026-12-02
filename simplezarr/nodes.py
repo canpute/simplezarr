@@ -14,6 +14,7 @@ from .codecs import (
 )
 from .indexing import ChunkGridIndexer, ZarrArraySlice
 from .misc import DTYPES, executor, resolve_fill_value
+from . import sharding
 from .stores import BaseStore, ListableStore, ReadableStore, WritableStore
 
 __all__ = [
@@ -400,6 +401,7 @@ class ZarrArray(ZarrNode):
         *,
         fill_value: object = None,
         chunk_shape: tuple[int, ...] | None = None,
+        shard_shape: tuple[int, ...] | None = None,
         chunk_path_separator: str = "/",
         codecs: list[dict] | None = None,
         dimension_names: list[str] | None = None,
@@ -422,6 +424,11 @@ class ZarrArray(ZarrNode):
             chunk_shape : tuple[int]
                 The shape of the chunks, must match the dimensions of ``shape``.
                 If not given or None, there is one chunk with the same shape as the array itself.
+            shard_shape : tuple[int]
+                The shape of the shards (groups of chunks stored in a single store key),
+                using the ``sharding_indexed`` codec. Must match the dimensions of ``shape``,
+                and each dimension must be a multiple of the corresponding ``chunk_shape``
+                dimension. If not given or None (default), no sharding is used.
             chunk_path_separator : str
                 The path-separator to use for chunks. Default '/'. Part of the metadata's ``chunk_key_encoding```.
             codecs : list[dict] | None
@@ -508,6 +515,22 @@ class ZarrArray(ZarrNode):
                 f"ZarrArray codecs must be a list of dicts with at least a field 'name', got {codecs!r}"
             )
 
+        # Check and apply shard_shape, by wrapping the codecs in a sharding codec.
+        # The array's chunk grid (in the metadata) then gets the shard shape; the
+        # chunk shape becomes part of the sharding codec's configuration.
+        if shard_shape is not None:
+            shard_shape = tuple(int(i) for i in shard_shape)
+            if len(shard_shape) != ndim:
+                raise ValueError(
+                    f"ZarrArray shard_shape does not match the shape ndim ({ndim}), got {shard_shape!r}"
+                )
+            sharding.validate_shard_shape(shard_shape, chunk_shape)
+            codecs = [sharding.build_sharding_codec(chunk_shape, codecs)]
+            chunk_grid = {
+                "name": "regular",
+                "configuration": {"chunk_shape": shard_shape},
+            }
+
         # Build metadata. The order of the keys matches their order in the spec.
         metadata = {
             "zarr_format": 3,
@@ -576,12 +599,9 @@ class ZarrArray(ZarrNode):
         name = self._chunk_grid["name"]
         if name != "regular":  # no-cover
             raise RuntimeError(f"Zarr chunk_grid extension {name!r} is not supported.")
+        # For sharded arrays this is the shard shape; it is resolved to the
+        # inner chunk shape when the sharding codec is parsed below.
         self._chunk_shape = tuple(self._chunk_grid["configuration"]["chunk_shape"])
-
-        self._chunk_grid_shape = tuple(
-            math.ceil(array_s / chunk_s)
-            for array_s, chunk_s in zip(self._shape, self._chunk_shape, strict=True)
-        )
 
         # EXTENSION_POINT: chunk_key_encoding
         self._chunk_key_encoding = meta["chunk_key_encoding"]
@@ -597,6 +617,53 @@ class ZarrArray(ZarrNode):
         # EXTENSION_POINT: codecs
         self._codecs = meta["codecs"]
         assert len(self._codecs) >= 1
+
+        # Detect the sharding codec. If present, the chunk shape in the metadata
+        # is the shard shape, and the chunk shape is defined by the codec's
+        # configuration. The array's codecs are then the codecs for the inner chunks.
+        # EXTENSION_POINT: codecs (sharding)
+        sharding_codecs = [
+            d
+            for d in self._codecs
+            if isinstance(d, dict) and d.get("name") == "sharding_indexed"
+        ]
+        if len(sharding_codecs) > 1:
+            raise RuntimeError("Zarr metadata contains multiple sharding codecs.")
+        if sharding_codecs:
+            if self._codecs[0] is not sharding_codecs[0]:
+                raise RuntimeError(
+                    "Zarr sharding codec must be the first codec in the metadata."
+                )
+            if len(self._codecs) > 1:
+                raise RuntimeError(
+                    "Zarr sharding codec must be the only codec in the metadata."
+                )
+            self._sharding = sharding.Sharding.from_codec_dict(sharding_codecs[0])
+            self._shard_shape = self._chunk_shape
+            self._chunks_per_shard = sharding.validate_shard_shape(
+                self._shard_shape, self._sharding.chunk_shape
+            )
+            self._chunk_shape = self._sharding.chunk_shape
+            self._codecs = self._sharding.codecs
+        else:
+            self._sharding = None
+            self._shard_shape = None
+            self._chunks_per_shard = None
+
+        # The chunk grid shapes, in inner chunks, and in shards if sharded
+        self._chunk_grid_shape = tuple(
+            math.ceil(array_s / chunk_s)
+            for array_s, chunk_s in zip(self._shape, self._chunk_shape, strict=True)
+        )
+        if self._sharding is not None:
+            self._shard_grid_shape = tuple(
+                math.ceil(array_s / shard_s)
+                for array_s, shard_s in zip(self._shape, self._shard_shape, strict=True)
+            )
+            self._shard_index_cache = {}  # shard index -> decoded index array
+        else:
+            self._shard_grid_shape = None
+
         self._codecs_resolved = None  # resolved and cached when first used
 
         # Parse optional fields
@@ -668,6 +735,26 @@ class ZarrArray(ZarrNode):
     def chunk_nbytes(self) -> int:
         """The size of each chunk in (uncompressed) bytes."""
         return int(self.chunk_size * self._dtype_bits / 8)
+
+    @property
+    def is_sharded(self) -> bool:
+        """Whether the array uses the ``sharding_indexed`` codec.
+
+        If True, multiple chunks are stored together in a shard (a single
+        store key), and the array has a ``shard_shape`` in addition to
+        its (inner) ``chunk_shape``.
+        """
+        return self._sharding is not None
+
+    @property
+    def shard_shape(self) -> tuple[int, ...] | None:
+        """The shape of each shard, or None if the array is not sharded."""
+        return self._shard_shape
+
+    @property
+    def shard_grid_shape(self) -> tuple[int, ...] | None:
+        """The shape of the shard grid (ndim elements), or None if the array is not sharded."""
+        return self._shard_grid_shape
 
     @property
     def chunks(self):
@@ -746,14 +833,12 @@ class ZarrArray(ZarrNode):
                 "ZarrArray.get_chunk_now() index is not within the chunk grid."
             )
 
+        # Sharding takes a different path
+        if self._sharding is not None:
+            return self._get_chunk_now_sharded(index, none_if_missing)
+
         # Load data. This could take a while if it's a remote/slow store
-        path = (
-            "c"
-            + self._chunk_path_separator
-            + self._chunk_path_separator.join(f"{x}" for x in index)
-        )
-        if self._path:
-            path = self._path + "/" + path
+        path = self._chunk_path(index)
         try:
             encoded_bytes = self._store.get(path)
         except FileNotFoundError:
@@ -771,6 +856,120 @@ class ZarrArray(ZarrNode):
             return None
         else:
             return np.full(self._chunk_shape, self._fill_value, self._dtype)
+
+    def _chunk_path(self, index) -> str:
+        """Get the store path for the chunk (or shard) with the given index."""
+        path = (
+            "c"
+            + self._chunk_path_separator
+            + self._chunk_path_separator.join(f"{x}" for x in index)
+        )
+        if self._path:
+            path = self._path + "/" + path
+        return path
+
+    def _get_chunk_now_sharded(self, index, none_if_missing) -> np.ndarray | None:
+        """Read a chunk from a shard. Helper function for ``get_chunk_now()``.
+
+        The shard's index is read from the store once (per shard), and cached,
+        so that subsequent reads of chunks in the same shard only need to read
+        the bytes of that chunk, using partial reads.
+        """
+        shard_index, local_index = sharding.split_chunk_index(
+            index, self._chunks_per_shard
+        )
+        path = self._chunk_path(shard_index)
+
+        # Get the index for this shard, from the cache, or by reading it from the store
+        index_array = self._shard_index_cache.get(shard_index, None)
+        shard_bytes = None
+        if index_array is None:
+            index_array, shard_bytes = self._load_shard_index(shard_index, path)
+
+        # Get the entry for the requested chunk
+        entry = index_array[local_index]
+        if sharding.is_missing_chunk(entry):
+            if none_if_missing:
+                return None
+            else:
+                return np.full(self._chunk_shape, self._fill_value, self._dtype)
+        offset, nbytes = int(entry[0]), int(entry[1])
+
+        # Load the encoded bytes for the chunk
+        if shard_bytes is not None:
+            encoded_bytes = shard_bytes[offset : offset + nbytes]
+        else:
+            encoded_bytes = self._store.get_partial_values([(path, offset, nbytes)])[0]
+
+        # Decode the chunk
+        _codecs, _types, codecs_reversed, types_reversed = self._get_codecs_resolved()
+        return _decode_with_codecs(
+            memoryview(encoded_bytes), codecs_reversed, types_reversed
+        )
+
+    def _load_shard_index(self, shard_index, path) -> tuple[np.ndarray, bytes | None]:
+        """Read the index of the given shard from the store, and add it to the cache.
+
+        For a shard that does not exist in the store, an index in which all
+        chunks are missing is cached.
+
+        Returns a tuple of the index array, and (if the whole shard was read)
+        the bytes of the whole shard, otherwise None.
+        """
+        index_size = sharding.index_encoded_size(
+            self._chunks_per_shard, self._sharding.index_codecs
+        )
+
+        # Determine what to read. Reading only the index requires knowing
+        # where the index starts, and thus the size of the shard.
+        whole_shard = False
+        if self._sharding.index_location == "start":
+            key_ranges = [(path, 0, index_size)]
+        else:
+            size_method = getattr(self._store, "size", None)
+            if callable(size_method):
+                try:
+                    shard_size = size_method(path)
+                except FileNotFoundError:
+                    index_array = self._cache_missing_shard_index(shard_index)
+                    return index_array, None
+                if shard_size < index_size:
+                    raise RuntimeError(
+                        f"Shard {path!r} is too small ({shard_size}) to contain a shard index of {index_size} bytes; the shard seems corrupt."
+                    )
+                key_ranges = [(path, shard_size - index_size, index_size)]
+            else:
+                # Without a size method, the whole shard must be read to find the index
+                whole_shard = True
+                key_ranges = [(path, 0, None)]
+
+        try:
+            shard_parts = self._store.get_partial_values(key_ranges)
+        except FileNotFoundError:
+            index_array = self._cache_missing_shard_index(shard_index)
+            return index_array, None
+
+        # Slice out the index
+        shard_bytes = shard_parts[0]
+        if self._sharding.index_location == "start":
+            index_bytes = shard_bytes[:index_size]
+            shard_bytes = None
+        else:
+            index_bytes = shard_bytes[len(shard_bytes) - index_size :]
+            if not whole_shard:
+                shard_bytes = None
+
+        index_array = sharding.decode_index(
+            index_bytes, self._chunks_per_shard, self._sharding.index_codecs
+        )
+        self._shard_index_cache[shard_index] = index_array
+        return index_array, shard_bytes
+
+    def _cache_missing_shard_index(self, shard_index) -> np.ndarray:
+        """Create and cache an index for a shard that is not in the store."""
+        index_array = sharding.make_index_array(self._chunks_per_shard)
+        self._shard_index_cache[shard_index] = index_array
+        return index_array
 
     def get_chunk_soon(self, index) -> Future[np.ndarray]:
         """Read a chunk and return a ``concurrent.futures.Future``.
@@ -840,14 +1039,13 @@ class ZarrArray(ZarrNode):
                 f"Chunk must have shape {self._chunk_shape!r} and dtype {self._dtype!r}, but got {data.shape!r} and {data.dtype!r}"
             )
 
+        # Sharding takes a different path
+        if self._sharding is not None:
+            self._set_chunk_now_sharded(index, data, check_empty)
+            return
+
         # Write (or erase) the chunk
-        path = (
-            "c"
-            + self._chunk_path_separator
-            + self._chunk_path_separator.join(f"{x}" for x in index)
-        )
-        if self._path:
-            path = self._path + "/" + path
+        path = self._chunk_path(index)
         if check_empty and np.all(data == self._fill_value):
             try:
                 self._store.erase(path)
@@ -859,6 +1057,55 @@ class ZarrArray(ZarrNode):
             )
             encoded_bytes = _encode_with_codecs(data, codecs, types)
             self._store.set(path, encoded_bytes)
+
+    def _set_chunk_now_sharded(self, index, data, check_empty) -> None:
+        """Write a chunk to a shard. Helper function for ``set_chunk_now()``.
+
+        A shard is stored in a single store key, so writing a chunk means
+        reading the whole shard, updating the chunk in it, and writing
+        the shard back (a read-modify-write). Writing chunks sequentially
+        is more efficient with a ``ShardBuffer``.
+        """
+        shard_index, local_index = sharding.split_chunk_index(
+            index, self._chunks_per_shard
+        )
+        path = self._chunk_path(shard_index)
+
+        # Read the current shard, if present
+        try:
+            shard_bytes = self._store.get(path)
+        except FileNotFoundError:
+            shard_bytes = None
+        if shard_bytes is None:
+            encoded_chunks = {}
+        else:
+            encoded_chunks = sharding.parse_shard(
+                shard_bytes, self._sharding, self._chunks_per_shard
+            )
+
+        # Add the encoded chunk (or remove it if it is all fill-value)
+        if check_empty and np.all(data == self._fill_value):
+            encoded_chunks.pop(local_index, None)
+        else:
+            codecs, types, _codecs_reversed, _types_reversed = (
+                self._get_codecs_resolved()
+            )
+            encoded_chunks[local_index] = bytes(
+                _encode_with_codecs(data, codecs, types)
+            )
+
+        # Write the shard back (or remove it if it has no chunks left)
+        shard = sharding.assemble_shard(
+            encoded_chunks, self._sharding, self._chunks_per_shard
+        )
+        self._shard_index_cache.pop(shard_index, None)
+        if shard is None:
+            try:
+                self._store.erase(path)
+            except FileNotFoundError:
+                pass
+        else:
+            self._store.set(path, shard)
 
     def set_chunk_soon(self, index, data) -> Future[None]:
         """Write a chunk and return a ``concurrent.futures.Future``.

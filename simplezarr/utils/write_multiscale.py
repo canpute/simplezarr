@@ -30,6 +30,8 @@ from dataclasses import dataclass
 import numpy as np
 
 import simplezarr
+from simplezarr.indexing import get_chunk_index_info_from_zarr_array_slice
+from simplezarr.sharding import ShardBuffer
 from simplezarr.utils.npzarrarray import NumpyZarrArray
 from simplezarr.utils.units import SPACE_UNITS, TIME_UNITS
 
@@ -97,6 +99,7 @@ def write_ome_zarr_pyramid(
     space_unit: str = "",
     base_scale: float | tuple[float, ...] = 1.0,
     chunk_shape: int | tuple[int] = 64,
+    shard_shape: int | tuple[int] | None = None,
     chunk_path_separator: str = ".",
     pyramid_path_prefix: str = "pyramid",
     max_memory: int = _DEFAULT_MAX_MEMORY,
@@ -128,6 +131,14 @@ def write_ome_zarr_pyramid(
             The scale of the original data (at level 0), default 1.0.
         chunk_shape : int or tuple[int]
             The chunk_shape for all levels in the new array. Default 64.
+        shard_shape : int or tuple[int] | None
+            The shard_shape for all levels in the new array, using the
+            ``sharding_indexed`` codec, so that chunks are bundled in shards
+            (one store key per shard). This is especially useful for stores
+            where each request is expensive (e.g. remote stores). Default None
+            for no sharding. Each dimension must be a multiple of the chunk
+            shape; the number of levels is not affected by it. See
+            ``ZarrArray.create()``.
         chunk_path_separator : str
             The path-separator to use for chunks. Default '.'.
         pyramid_path_prefix : str
@@ -227,6 +238,25 @@ def write_ome_zarr_pyramid(
     else:
         raise TypeError(f"Invalid chunk_shape {chunk_shape}")
 
+    # Shard shape
+    if shard_shape is None:
+        pass
+    elif isinstance(shard_shape, int):
+        shard_shape = (*array_shape[:-zyx_ndim], *((shard_shape,) * zyx_ndim))
+    elif isinstance(shard_shape, tuple) and all(
+        isinstance(x, int) for x in shard_shape
+    ):
+        if len(shard_shape) != ndim:
+            raise ValueError("shard_shape does not match ndim")
+    else:
+        raise TypeError(f"Invalid shard_shape {shard_shape}")
+    if shard_shape is not None:
+        for i in range(ndim):
+            if shard_shape[i] <= 0 or shard_shape[i] % chunk_shape[i] != 0:
+                raise ValueError(
+                    f"shard_shape {shard_shape} must be a positive multiple of chunk_shape {chunk_shape} in each dimension."
+                )
+
     # Path separator
     if not isinstance(chunk_path_separator, str):
         raise ValueError("chunk_path_separator must be str.")
@@ -291,6 +321,7 @@ def write_ome_zarr_pyramid(
                 pyramids[pyramid_index].dtype,
                 fill_value=pyramids[pyramid_index].fill_value,
                 chunk_shape=chunk_shape,
+                shard_shape=shard_shape,
                 chunk_path_separator=chunk_path_separator,
                 codecs=pyramids[pyramid_index].codecs,
                 dimension_names=tuple(axes),
@@ -384,6 +415,39 @@ def write_ome_zarr_pyramid(
     return zarr_group
 
 
+def _add_selection_to_shard_buffer(shard_buffer, zarr_array, index, data):
+    """Add the chunks of a (chunk-aligned) selection to a ShardBuffer.
+
+    The ``index`` is a tuple of slices (one per dimension), matching the
+    given data. Selections that do not cover whole chunks (only at the
+    edge of the array) are merged with the chunk's current content.
+    """
+    # Normalize the selection to slices that the chunk-info function understands
+    selection = []
+    for i in range(zarr_array.ndim):
+        s = index[i] if i < len(index) else slice(None)
+        if s.start is None or s.stop is None:
+            s = slice(0, zarr_array.shape[i], s.step or 1)
+        selection.append(s)
+    selection = tuple(selection)
+    chunk_index_infos = get_chunk_index_info_from_zarr_array_slice(
+        selection, zarr_array.shape, zarr_array.chunk_shape
+    )
+    for info in chunk_index_infos:
+        is_full_chunk = (
+            all(s.start == 0 for s in info.chunk_slices)
+            and tuple(s.stop for s in info.chunk_slices) == zarr_array.chunk_shape
+        )
+        sub_data = data[*info.array_slices]
+        if is_full_chunk:
+            shard_buffer.add_chunk(info.chunk_index, sub_data)
+        else:
+            # A chunk at the edge of the array, only partially covered by the selection
+            chunk_data = zarr_array.get_chunk_now(info.chunk_index).copy()
+            chunk_data[*info.chunk_slices] = sub_data
+            shard_buffer.add_chunk(info.chunk_index, chunk_data)
+
+
 def _write_simple_pyramid(src_array, new_arrays, zyx_ndim, method):
     """Straightforward algorithm to create a pyramid."""
 
@@ -395,6 +459,7 @@ def _write_simple_pyramid(src_array, new_arrays, zyx_ndim, method):
     data = src_data
 
     futures = []
+    shard_buffers = []  # One ShardBuffer per level, for sharded arrays
     for level, new_array in enumerate(new_arrays):
         if level > 0:
             data = _downsample_to_shape(
@@ -402,12 +467,20 @@ def _write_simple_pyramid(src_array, new_arrays, zyx_ndim, method):
             )
 
         # Write
-        fut = new_array[...].set_soon(data)
-        futures.append(fut)
+        if new_array.is_sharded:
+            # Buffer the chunks, so that each shard is written in one go
+            shard_buffer = ShardBuffer(new_array)
+            shard_buffers.append(shard_buffer)
+            _add_selection_to_shard_buffer(shard_buffer, new_array, (), data)
+        else:
+            fut = new_array[...].set_soon(data)
+            futures.append(fut)
 
     # Wait for all writing to finish
     for fut in futures:
         fut.result()
+    for shard_buffer in shard_buffers:
+        shard_buffer.flush()
 
 
 def _write_large_pyramid(
@@ -457,8 +530,20 @@ def _write_large_pyramid(
     pending_nbytes = 0
     write_budget = 0
 
+    # For sharded target arrays: buffer chunks per shard, so that each shard
+    # is written in one go. Shards are written as soon as they are complete;
+    # incomplete shards are written (merged with the disk content) on flush.
+    shard_buffers = {}  # array id -> ShardBuffer
+
     def submit_write(zarr_array, index, data):
         nonlocal pending_nbytes
+        if zarr_array.is_sharded:
+            shard_buffer = shard_buffers.get(id(zarr_array))
+            if shard_buffer is None:
+                shard_buffer = shard_buffers[id(zarr_array)] = ShardBuffer(zarr_array)
+            shard_buffer.max_pending_nbytes = write_budget or None
+            _add_selection_to_shard_buffer(shard_buffer, zarr_array, index, data)
+            return
         fut = zarr_array[index].set_soon(data)
         nbytes = data.nbytes
         pending.append((fut, nbytes))
@@ -538,6 +623,8 @@ def _write_large_pyramid(
             fut, nbytes = pending.popleft()
             pending_nbytes -= nbytes
             fut.result()
+        for shard_buffer in shard_buffers.values():
+            shard_buffer.flush()
 
         level += k
 
