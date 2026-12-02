@@ -49,6 +49,7 @@ import random
 import stat
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 try:
@@ -64,6 +65,8 @@ __all__ = [
     "MemoryStore",
     "LocalStore",
     "SftpStore",
+    "ZipStore",
+    "ZipDirStore",
     "WrapperStore",
     "SlowStore",
     "RetryStore",
@@ -353,6 +356,13 @@ class MemoryStore(ReadableStore, WritableStore, ListableStore):
         """The total number of bytes stored in this store."""
         return sum(len(x) for x in self._dict.values())
 
+    def size(self, key: str) -> int:
+        """The size (in bytes) of the value at the given key."""
+        try:
+            return len(self._dict[key])
+        except KeyError:
+            raise FileNotFoundError(f"size(): key {key!r} does not exist.") from None
+
     def _get(self, key: str) -> bytes:
         try:
             return self._dict[key]
@@ -408,6 +418,14 @@ class LocalStore(ReadableStore, WritableStore, ListableStore):
     def path(self) -> Path:
         """The path on the local filesystem that represents the root of this store."""
         return self._path
+
+    def size(self, key: str) -> int:
+        """The size (in bytes) of the value at the given key."""
+        p = self._path.joinpath(*key.split("/"))
+        if p.is_file():
+            return p.stat().st_size
+        else:
+            raise FileNotFoundError(f"size(): key {key!r} does not exist.")
 
     def _get(self, key: str) -> bytes:
         p = self._path.joinpath(*key.split("/"))
@@ -627,6 +645,11 @@ class SftpStore(ReadableStore, WritableStore, ListableStore):
     def path(self) -> str:
         """The path on the server that represents the root of this store."""
         return self._path or "/"
+
+    def size(self, key: str) -> int:
+        """The size (in bytes) of the value at the given key."""
+        p = self._key_to_path(key)
+        return self._with_sftp(lambda sftp: sftp.stat(p).st_size)
 
     def close(self):
         """Close the connection(s), if the store owns them."""
@@ -907,6 +930,309 @@ class SftpStore(ReadableStore, WritableStore, ListableStore):
         return self._with_sftp(op)
 
 
+# %%%%% Zip stores
+
+
+class _StoreFile:
+    """A read-only, seekable file-like object for a key in a store.
+
+    The data is served with ``get_partial_values()``, with a read-ahead
+    buffer, so that e.g. ``zipfile`` can efficiently use a zip file that
+    lives in a store, without downloading it as a whole.
+    """
+
+    def __init__(self, store, key: str, size: int, buffer_size: int = 64 * 1024):
+        self._store = store
+        self._key = key
+        self._size = size
+        self._buffer_size = int(buffer_size)
+        self._pos = 0
+        self._buffer = b""
+        self._buffer_start = 0  # the file offset of the first byte in the buffer
+
+    # The file protocol used by zipfile
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def writable(self):
+        return False
+
+    @property
+    def closed(self):
+        return False
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            pos = offset
+        elif whence == 1:
+            pos = self._pos + offset
+        elif whence == 2:
+            pos = self._size + offset
+        else:
+            raise ValueError(f"Invalid whence value {whence!r}")
+        self._pos = min(max(0, pos), self._size)
+        return self._pos
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = self._size - self._pos
+        if size == 0 or self._pos >= self._size:
+            return b""
+        i = self._pos - self._buffer_start
+        if not (0 <= i < len(self._buffer)):
+            # Refill the buffer at the current position
+            data = self._store.get_partial_values(
+                [(self._key, self._pos, max(size, self._buffer_size))]
+            )[0]
+            if not data:
+                return b""
+            self._buffer = data
+            self._buffer_start = self._pos
+            i = 0
+        result = self._buffer[i : i + size]
+        self._pos += len(result)
+        return result
+
+    def close(self):
+        pass  # There is nothing to close; the store stays as it is
+
+    def flush(self):
+        pass
+
+
+class ZipStore(ReadableStore, ListableStore):
+    """Implementation of a readable and listable store, using a zip file.
+
+    The keys are the entry names in the zip file. The zip file can be a local
+    file (``ZipStore(path)``), or a key in another store (``ZipStore(store,
+    key)``). In the latter case the store must implement ``size()`` (all
+    stores in this module do), and the data is read with byte-range requests,
+    so that e.g. a zip file on an SFTP server does not need to be downloaded
+    as a whole (only its central directory, and the ranges that are read).
+
+    Zip files cannot efficiently be updated in-place, so this store is
+    read-only. To produce a zip file, write the zarr to a normal store, and
+    then zip it (e.g. with ``zipfile``, or with the ``zip`` command).
+
+    This store uses Python's builtin ``zipfile`` module, and therefore
+    supports zip64 (files over 4 GiB, and over 65535 entries).
+
+    Arguments:
+        path_or_store : a filesystem path to a zip file, or a store
+            (ReadableStore) in which the zip file is stored.
+        key : the key of the zip file in the given store.
+    """
+
+    def __init__(self, path_or_store, key: str | None = None):
+        if isinstance(path_or_store, (str, Path)):
+            if key is not None:
+                raise TypeError(
+                    "ZipStore() takes a path, or a store and a key, not both."
+                )
+            self._name = str(path_or_store)
+            self._zip = zipfile.ZipFile(path_or_store, mode="r")
+        elif isinstance(path_or_store, ReadableStore):
+            if key is None:
+                raise TypeError("ZipStore() requires a key when a store is given.")
+            self._name = key
+            if isinstance(path_or_store, LocalStore):
+                # A local zip file: open it directly
+                zip_path = path_or_store.path.joinpath(*key.split("/"))
+                self._zip = zipfile.ZipFile(zip_path, mode="r")
+            else:
+                # A zip in e.g. a remote store: serve it as a file-like object
+                size_method = getattr(path_or_store, "size", None)
+                if not callable(size_method):
+                    raise TypeError(
+                        f"ZipStore() requires a store that implements size() "
+                        f"(needed to determine the size of the zip file), "
+                        f"got {path_or_store!r}"
+                    )
+                size = size_method(key)
+                self._zip = zipfile.ZipFile(
+                    _StoreFile(path_or_store, key, size), mode="r"
+                )
+        else:
+            raise TypeError(
+                f"ZipStore() expected a path, or a store and a key, got {path_or_store!r}"
+            )
+
+        # The entry names and their info. Directory entries are ignored,
+        # since keys never end with a '/'.
+        self._entries = {
+            info.filename: info for info in self._zip.infolist() if not info.is_dir()
+        }
+
+    def __repr__(self):
+        return (
+            f"<{self.__class__.__name__} '{self._name}' "
+            f"with {len(self._entries)} entries at {hex(id(self))}>"
+        )
+
+    def close(self):
+        """Close the underlying zip file."""
+        self._zip.close()
+
+    def _get(self, key: str) -> bytes:
+        try:
+            info = self._entries[key]
+        except KeyError:
+            raise FileNotFoundError(f"get(): key {key!r} does not exist.") from None
+        return self._zip.read(info)
+
+    def _get_partial_values(
+        self, key_ranges: List[tuple[str, int, int | None]]
+    ) -> list[bytes]:
+        result = []
+        for key, start, length in key_ranges:
+            try:
+                info = self._entries[key]
+            except KeyError:
+                raise FileNotFoundError(
+                    f"Key {key!r} does not exist (for getting partial value)."
+                ) from None
+            with self._zip.open(info) as f:
+                f.seek(start)
+                result.append(f.read(length))
+        return result
+
+    def _list(self) -> list[str]:
+        return sorted(self._entries.keys())
+
+
+class ZipDirStore(ReadableStore, ListableStore):
+    """A store that wraps another store, and presents zip files as directories.
+
+    In the wrapped store, a file that ends in ``.zip`` is presented as a
+    directory with. The keys below it are the entry names of the zip file,
+    so that e.g. a directory with zipped zarr files looks like a directory
+    with plain zarr files::
+
+        store = ZipDirStore(LocalStore("my_data"))
+        group = open_zarr(store, "dataset.ome.zarr.zip")
+
+    Zip files that contain the data in a root folder named like the original
+    directory (i.e. entries like "dataset.ome.zarr/zarr.json") and zips
+    without such a root folder are both supported. Other files/directories
+    are passed through unchanged, so plain and zipped data can be mixed.
+
+    The zip files are opened lazily. When the wrapped store is not a
+    local store, they are read with byte-range requests (see ZipStore),
+    so remote zip files are not downloaded as a whole.
+
+    Arguments:
+        store : the store that contains the zip files (ReadableStore and ListableStore).
+        extension : the file-extension that marks zip files (default ".zip").
+    """
+
+    def __init__(self, store: ReadableStore, *, extension: str = ".zip"):
+        if not isinstance(store, ListableStore):
+            raise TypeError(f"ZipDirStore() requires a listable store, got {store!r}")
+        self._sub = store
+        self._extension = extension
+        self._lock = threading.Lock()
+        self._zips = {}  # zip key → ZipStore, opened lazily
+        self._zip_names = {}  # dir prefix → the set of names that are zips
+
+    def __repr__(self):
+        return f"<{self.__class__.__name__} of {self._sub!r} at {hex(id(self))}>"
+
+    def close(self):
+        """Close the zip files that have been opened (not the wrapped store)."""
+        with self._lock:
+            zips = self._zips
+            self._zips = {}
+        for zip_store in zips.values():
+            zip_store.close()
+
+    def _zip_names_for(self, prefix: str) -> set:
+        # The names of the zip files in the given dir-prefix, cached. The
+        # prefix is a key-prefix (i.e. "" or "foo/").
+        with self._lock:
+            names = self._zip_names.get(prefix, None)
+        if names is None:
+            names = set()
+            for item in self._sub.list_dir(prefix or "/"):
+                if not item.endswith("/") and item.endswith(self._extension):
+                    names.add(item[len(prefix) :])
+            with self._lock:
+                self._zip_names[prefix] = names
+        return names
+
+    def _get_zip_store(self, prefix: str, name: str) -> ZipStore:
+        zip_key = prefix + name
+        with self._lock:
+            zip_store = self._zips.get(zip_key, None)
+            if zip_store is None:
+                zip_store = ZipStore(self._sub, zip_key)
+                self._zips[zip_key] = zip_store
+            return zip_store
+
+    def _resolve(self, key: str):
+        # Map a key to a zip store (and the entry name in the zip), or None
+        # if the key does not refer to content inside a zip file.
+        parts = key.split("/")
+        for i, part in enumerate(parts):
+            if not part.endswith(self._extension):
+                continue
+            parent = "/".join(parts[:i])
+            prefix = f"{parent}/" if parent else ""
+            if part in self._zip_names_for(prefix):
+                rest = "/".join(parts[i + 1 :])
+                return self._get_zip_store(prefix, part), part, rest
+        return None, None, key
+
+    def _get(self, key: str) -> bytes:
+        zip_store, name, rest = self._resolve(key)
+        if zip_store is None:
+            return self._sub.get(key)
+        if not rest:
+            raise FileNotFoundError(
+                f"get(): key {key!r} does not exist (it is a directory)."
+            )
+        # Support zips with and without a root folder named after the
+        # original directory (i.e. the zip name minus the extension)
+        stem = name[: -len(self._extension)]
+        try:
+            return zip_store._get(rest)
+        except FileNotFoundError:
+            pass
+        try:
+            return zip_store._get(stem + "/" + rest)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"get(): key {key!r} does not exist.") from None
+
+    def _list(self) -> list[str]:
+        keys = []
+        ext = self._extension
+        for key in self._sub.list():
+            if key.endswith(ext):
+                # Present the zip as a directory: its entries are keys
+                # under its own name
+                prefix, _, name = key.rpartition("/")
+                prefix += "/" if prefix else ""
+                stem = name[: -len(ext)]
+                zip_store = self._get_zip_store(prefix, name)
+                for entry in zip_store.list():
+                    if entry.startswith(stem + "/"):
+                        keys.append(prefix + name + "/" + entry[len(stem) + 1 :])
+                    else:
+                        keys.append(prefix + name + "/" + entry)
+            else:
+                keys.append(key)
+        return sorted(keys)
+
+
+# %%%%% Implementations
+
+
 class WrapperStore(ReadableStore, WritableStore, ListableStore):
     """A store that wraps another store.
 
@@ -1165,6 +1491,5 @@ class RetryStore(WrapperStore):
 # More store ideas:
 #
 # class LoggingStore:
-# class ZipStore:
 # class S3Store:
 # class HttpStore:
