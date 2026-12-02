@@ -417,6 +417,8 @@ def _make_aggregate_future(futures: list[Future]) -> Future:
 class ShardBuffer:
     """Buffer to efficiently write many chunks to a sharded ``ZarrArray``.
 
+    In this project it is used in ``write_multiscale.py``.
+
     Writing a chunk to a sharded array with ``set_chunk_now()`` is a
     read-modify-write of the whole shard. When writing many chunks
     sequentially (e.g. when creating a new array), this class avoids
