@@ -469,34 +469,6 @@ class BloscCodec(BaseCompressionCodec):
         return memoryview(c.decode(value))
 
 
-@register_codec
-class ShardingCodec(BaseCodec):
-    """Implements a Zarr ``array -> bytes`` codec for sharding.
-
-    Sharding logically splits chunks (“shards”) into sub-chunks (“inner chunks”)
-    that can be individually compressed and accessed. This allows to colocate
-    multiple chunks within one storage object, bundling them in shards.
-
-    This codec *wraps* other codecs, which are applied for each shard.
-
-    See https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/index.html
-    """
-
-    # AK: Cool, but let's skip for now
-    # Probably not too hard to implement, let's peek at https://github.com/zarr-developers/zarr-python/blob/main/src/zarr/codecs/sharding.py
-
-    name = "sharding_indexed"
-    kind = "a->b"
-
-    def encode(self, value: memoryview) -> memoryview:
-        raise NotImplementedError()
-
-    def decode(
-        self, value: memoryview, decoded_representation_type: type
-    ) -> memoryview:
-        raise NotImplementedError()
-
-
 # %%%%% Extension codecs (not part of the Zarr spec, but common or easy to implement)
 
 
