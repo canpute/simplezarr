@@ -911,7 +911,12 @@ def test_write_multiscale_sharded():
         # The chunks are stored in shards: 4 shard keys (2x2 shard grid)
         # Note: the default chunk_path_separator of the pyramid writer is "."
         shard_keys = {key for key in s.dict.keys() if key.startswith("level0/c.")}
-        assert shard_keys == {"level0/c.0.0", "level0/c.0.1", "level0/c.1.0", "level0/c.1.1"}
+        assert shard_keys == {
+            "level0/c.0.0",
+            "level0/c.0.1",
+            "level0/c.1.0",
+            "level0/c.1.1",
+        }
 
         # The data is correct at all levels, for all algorithms
         a0 = arr0[...].get_now()
@@ -989,20 +994,29 @@ def test_write_multiscale_sharded_validation():
     a = np.zeros((8, 8), np.float32)
     with pytest.raises(ValueError):
         # shard_shape not a multiple of chunk_shape
-        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=3)
+        write_ome_zarr_pyramid(
+            s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=3
+        )
     with pytest.raises(ValueError):
         # shard_shape ndim mismatch
-        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=(4, 4, 4))
+        write_ome_zarr_pyramid(
+            s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=(4, 4, 4)
+        )
     with pytest.raises(TypeError):
-        write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape="4")
+        write_ome_zarr_pyramid(
+            s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape="4"
+        )
 
 
 def test_write_multiscale_sharded_metadata():
     s = MemoryStore()
     a = np.zeros((8, 8), np.float32)
-    write_ome_zarr_pyramid(s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=4, nlevels=2)
+    write_ome_zarr_pyramid(
+        s, "", "yx", PyramidData(a), chunk_shape=2, shard_shape=4, nlevels=2
+    )
 
     import json
+
     meta = json.loads(s.get("level0/zarr.json").decode())
     assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [4, 4]
     assert len(meta["codecs"]) == 1

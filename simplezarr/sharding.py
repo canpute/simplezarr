@@ -95,7 +95,8 @@ class Sharding:
     def from_codec_dict(cls, codec_dict: dict) -> Sharding:
         """Create a Sharding object from the codec dict in the array metadata."""
         if not (
-            isinstance(codec_dict, dict) and codec_dict.get("name") == "sharding_indexed"
+            isinstance(codec_dict, dict)
+            and codec_dict.get("name") == "sharding_indexed"
         ):
             raise TypeError(
                 f"Sharding.from_codec_dict() needs a dict with name 'sharding_indexed', got {codec_dict!r}"
@@ -282,7 +283,9 @@ def assemble_shard(
     if sharding.index_location == "start":
         # The offsets are relative to the start of the shard, which includes the index
         mask = index_array[..., 0] != MAX_UINT64
-        index_array[mask, 0] += index_encoded_size(chunks_per_shard, sharding.index_codecs)
+        index_array[mask, 0] += index_encoded_size(
+            chunks_per_shard, sharding.index_codecs
+        )
         parts.insert(0, encode_index(index_array, sharding.index_codecs))
     else:
         parts.append(encode_index(index_array, sharding.index_codecs))
@@ -342,7 +345,9 @@ def build_sharding_codec(
 # %%%%% Buffer for sequential writing
 
 
-def _write_shard_job(array, path, shard_index, encoded_chunks, fill_chunks, merge_with_existing):
+def _write_shard_job(
+    array, path, shard_index, encoded_chunks, fill_chunks, merge_with_existing
+):
     """Executor job for ``ShardBuffer``: write one shard to the store.
 
     If ``merge_with_existing`` is True, the buffered chunks are first merged
@@ -488,9 +493,7 @@ class ShardBuffer:
             )
 
         # Get the shard that this chunk belongs to
-        shard_index, local_index = split_chunk_index(
-            index, array._chunks_per_shard
-        )
+        shard_index, local_index = split_chunk_index(index, array._chunks_per_shard)
         encoded_chunks = self._encoded_chunks.setdefault(shard_index, {})
         fill_chunks = self._fill_chunks.setdefault(shard_index, set())
         self._chunk_counts.setdefault(shard_index, 0)

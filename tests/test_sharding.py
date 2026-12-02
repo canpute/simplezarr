@@ -29,7 +29,9 @@ from simplezarr.sharding import (
 
 
 def test_sharding_from_codec_dict():
-    codec_dict = build_sharding_codec((2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}])
+    codec_dict = build_sharding_codec(
+        (2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}]
+    )
     s = Sharding.from_codec_dict(codec_dict)
     assert s.chunk_shape == (2, 2)
     assert s.codecs == [{"name": "bytes", "configuration": {"endian": "little"}}]
@@ -52,7 +54,9 @@ def test_sharding_from_codec_dict():
 
 
 def test_sharding_from_codec_dict_invalid():
-    ok_codec_dict = build_sharding_codec((2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}])
+    ok_codec_dict = build_sharding_codec(
+        (2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}]
+    )
 
     with pytest.raises(TypeError):
         Sharding.from_codec_dict({"name": "bytes"})
@@ -80,7 +84,9 @@ def test_sharding_from_codec_dict_invalid():
         {"chunk_shape": [2, 2], "codecs": []},
     ]:
         with pytest.raises(TypeError):
-            Sharding.from_codec_dict({"name": "sharding_indexed", "configuration": config})
+            Sharding.from_codec_dict(
+                {"name": "sharding_indexed", "configuration": config}
+            )
 
     assert ok_codec_dict  # Show that the above did not touch the valid case
 
@@ -150,7 +156,9 @@ def test_index_encoded_size():
 
 def test_assemble_and_parse_shard():
     sharding = Sharding.from_codec_dict(
-        build_sharding_codec((2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}])
+        build_sharding_codec(
+            (2, 2), [{"name": "bytes", "configuration": {"endian": "little"}}]
+        )
     )
     chunks_per_shard = (2, 2)
 
@@ -178,7 +186,9 @@ def test_assemble_and_parse_shard():
 def test_assemble_shard_layout():
     # The index is at the end by default, and the chunks are in C order
     sharding = Sharding.from_codec_dict(
-        build_sharding_codec((1, 1), [{"name": "bytes", "configuration": {"endian": "little"}}])
+        build_sharding_codec(
+            (1, 1), [{"name": "bytes", "configuration": {"endian": "little"}}]
+        )
     )
     chunks_per_shard = (2, 2)
     encoded_chunks = {(0, 0): b"a", (0, 1): b"bb", (1, 0): b"ccc", (1, 1): b"dddd"}
@@ -189,7 +199,9 @@ def test_assemble_shard_layout():
     index_array[0, 1] = (1, 2)
     index_array[1, 0] = (3, 3)
     index_array[1, 1] = (6, 4)
-    assert shard == b"abbcccdddd" + bytes(encode_index(index_array, DEFAULT_INDEX_CODECS))
+    assert shard == b"abbcccdddd" + bytes(
+        encode_index(index_array, DEFAULT_INDEX_CODECS)
+    )
 
 
 def test_assemble_and_parse_shard_index_location_start():
@@ -243,10 +255,18 @@ class CountingStore(MemoryStore):
         return super().get_partial_values(key_ranges)
 
 
-def _make_sharded_array(store=None, shape=(8, 8), chunk_shape=(2, 2), shard_shape=(4, 4)):
+def _make_sharded_array(
+    store=None, shape=(8, 8), chunk_shape=(2, 2), shard_shape=(4, 4)
+):
     store = store or MemoryStore()
     return store, ZarrArray.create(
-        store, "arr", shape, "uint16", chunk_shape=chunk_shape, shard_shape=shard_shape, fill_value=0
+        store,
+        "arr",
+        shape,
+        "uint16",
+        chunk_shape=chunk_shape,
+        shard_shape=shard_shape,
+        fill_value=0,
     )
 
 
@@ -255,7 +275,10 @@ def test_create_sharded_metadata():
 
     # Metadata: the chunk grid has the shard shape, the codecs are wrapped
     meta = json.loads(store.get("arr/zarr.json").decode())
-    assert meta["chunk_grid"] == {"name": "regular", "configuration": {"chunk_shape": [4, 4]}}
+    assert meta["chunk_grid"] == {
+        "name": "regular",
+        "configuration": {"chunk_shape": [4, 4]},
+    }
     assert len(meta["codecs"]) == 1
     assert meta["codecs"][0]["name"] == "sharding_indexed"
     config = meta["codecs"][0]["configuration"]
@@ -276,13 +299,19 @@ def test_create_sharded_invalid():
     store = MemoryStore()
     with pytest.raises(ValueError):
         # shard_shape ndim mismatch
-        ZarrArray.create(store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4,))
+        ZarrArray.create(
+            store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4,)
+        )
     with pytest.raises(ValueError):
         # shard_shape not a multiple of chunk_shape
-        ZarrArray.create(store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4, 3))
+        ZarrArray.create(
+            store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4, 3)
+        )
     with pytest.raises(ValueError):
         # shard_shape with a zero dimension
-        ZarrArray.create(store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(0, 4))
+        ZarrArray.create(
+            store, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(0, 4)
+        )
 
 
 def test_sharded_roundtrip():
@@ -338,7 +367,15 @@ def test_sharded_fill_value_and_missing():
 
     # A non-zero fill value
     store2 = MemoryStore()
-    arr2 = ZarrArray.create(store2, "arr", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4, 4), fill_value=42)
+    arr2 = ZarrArray.create(
+        store2,
+        "arr",
+        (8, 8),
+        "uint16",
+        chunk_shape=(2, 2),
+        shard_shape=(4, 4),
+        fill_value=42,
+    )
     assert np.array_equal(arr2.get_chunk_now((0, 0)), np.full((2, 2), 42, "uint16"))
 
     # A shard from which all chunks are erased is removed from the store
@@ -441,8 +478,13 @@ def test_sharded_index_location_start():
     shard = store.get("arr/c/0/0")
     cps = (2, 2)
     index_size = index_encoded_size(cps, codec_dict["configuration"]["index_codecs"])
-    index_array = decode_index(shard[:index_size], cps, codec_dict["configuration"]["index_codecs"])
-    assert tuple(index_array[0, 0]) == (index_size, 8)  # first chunk right after the index
+    index_array = decode_index(
+        shard[:index_size], cps, codec_dict["configuration"]["index_codecs"]
+    )
+    assert tuple(index_array[0, 0]) == (
+        index_size,
+        8,
+    )  # first chunk right after the index
 
 
 def test_sharded_no_size_method():
@@ -481,7 +523,14 @@ def test_interop_read_zarr_python():
     try:
         path = os.path.join(tmp, "test.zarr")
         data = np.arange(64, dtype="uint16").reshape(8, 8)
-        za = zarr.create_array(path, shape=(8, 8), dtype="uint16", chunks=(2, 2), shards=(4, 4), fill_value=0)
+        za = zarr.create_array(
+            path,
+            shape=(8, 8),
+            dtype="uint16",
+            chunks=(2, 2),
+            shards=(4, 4),
+            fill_value=0,
+        )
         za[:] = data
 
         arr = open_zarr(LocalStore(path))
@@ -501,7 +550,15 @@ def test_interop_write_simplezarr():
     try:
         path = os.path.join(tmp, "test.zarr")
         store = LocalStore(path)
-        arr = ZarrArray.create(store, "", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4, 4), fill_value=0)
+        arr = ZarrArray.create(
+            store,
+            "",
+            (8, 8),
+            "uint16",
+            chunk_shape=(2, 2),
+            shard_shape=(4, 4),
+            fill_value=0,
+        )
         data = np.arange(64, dtype="uint16").reshape(8, 8)
         for i in range(4):
             for j in range(4):
@@ -522,7 +579,15 @@ def test_interop_write_simplezarr_index_start():
     try:
         path = os.path.join(tmp, "test.zarr")
         store = LocalStore(path)
-        arr = ZarrArray.create(store, "", (8, 8), "uint16", chunk_shape=(2, 2), shard_shape=(4, 4), fill_value=0)
+        arr = ZarrArray.create(
+            store,
+            "",
+            (8, 8),
+            "uint16",
+            chunk_shape=(2, 2),
+            shard_shape=(4, 4),
+            fill_value=0,
+        )
         # Rewrite the metadata with the index at the start
         metadata = json.loads(store.get("zarr.json").decode())
         metadata["codecs"][0]["configuration"]["index_codecs"] = [
@@ -563,7 +628,10 @@ def test_shard_buffer_writes_complete_shards():
     buf.flush_now()  # the writes are submitted to the executor, so wait for them
     assert "arr/c/0/0" in store.dict  # written, even though the shard was complete
     got = np.concatenate(
-        [np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1) for i in range(2)],
+        [
+            np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1)
+            for i in range(2)
+        ],
         axis=0,
     )
     assert np.array_equal(got, data)
@@ -639,7 +707,10 @@ def test_shard_buffer_backpressure():
     buf.flush_now()
 
     got = np.concatenate(
-        [np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1) for i in range(2)],
+        [
+            np.concatenate([arr.get_chunk_now((i, j)) for j in range(2)], axis=1)
+            for i in range(2)
+        ],
         axis=0,
     )
     assert np.array_equal(got, data)
