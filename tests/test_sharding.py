@@ -409,11 +409,11 @@ def test_sharded_partial_reads_and_index_cache():
     # The index of a shard is 16 * 4 + 4 (crc32c) = 68 bytes
     index_size = 68
 
-    # Reading a chunk from a cold shard: read the index, then the chunk
+    # Reading a chunk from a cold shard: read the index (as a suffix read,
+    # so no size() of the shard is needed), then the chunk
     arr.get_chunk_now((0, 0))
     assert store.pgv_calls == 2  # index + chunk
-    assert store.pgv_ranges[0][0] == "arr/c/0/0"
-    assert store.pgv_ranges[0][2] == index_size
+    assert store.pgv_ranges[0] == ("arr/c/0/0", -index_size, index_size)
 
     # Reading another chunk from the same (warm) shard: only the chunk itself
     store.pgv_calls = 0
@@ -428,10 +428,13 @@ def test_sharded_partial_reads_and_index_cache():
     arr.get_chunk_now((0, 1))
     assert store.pgv_calls == 2  # index + chunk
 
-    # A missing shard is also cached: no reads at all for it
+    # A missing shard is also cached: the first read tries one suffix read
+    # (which fails with FileNotFoundError), after that no more reads happen
     store.pgv_calls = 0
     arr.get_chunk_now((3, 3))
-    assert store.pgv_calls == 0
+    assert store.pgv_calls == 1
+    arr.get_chunk_now((3, 3))
+    assert store.pgv_calls == 1
 
 
 def test_sharded_partial_shards_at_edge():
@@ -487,18 +490,19 @@ def test_sharded_index_location_start():
     )  # first chunk right after the index
 
 
-def test_sharded_no_size_method():
-    # A store without a size() method reads the whole shard to locate the index.
-    # The size attribute is made non-callable, which triggers the fallback.
+def test_sharded_read_does_not_need_size():
+    # Reading a shard index uses a suffix read (negative start), so the
+    # store's size() method is never needed.
     class NoSizeStore(MemoryStore):
-        size = None
+        def size(self, key):
+            raise AssertionError("size() should not be called")
 
     store = NoSizeStore()
     _, arr = _make_sharded_array(store)
     arr.set_chunk_now((0, 0), np.ones((2, 2), "uint16"))
     arr.set_chunk_now((0, 1), np.full((2, 2), 2, "uint16"))
 
-    # Delete the cache so that the index is read again via the fallback
+    # Delete the cache so that the index is read again
     arr._shard_index_cache.clear()
     assert np.array_equal(arr.get_chunk_now((0, 0)), np.ones((2, 2), "uint16"))
     assert np.array_equal(arr.get_chunk_now((0, 1)), np.full((2, 2), 2, "uint16"))

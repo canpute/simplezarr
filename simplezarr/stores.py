@@ -175,6 +175,9 @@ class ReadableStore(BaseStore):
 
         The ``key_ranges`` is an iterable of (key, range_start, range_length),
         where range_length may be None to indicate the full remaining length.
+        A negative range_start counts from the end of the value (like Python
+        slicing), so e.g. (key, -100, 100) gets the last 100 bytes, without
+        needing to know the size of the value.
         """
         key_ranges2 = []
         for key_range in key_ranges:
@@ -191,7 +194,12 @@ class ReadableStore(BaseStore):
         # Default implementation, using .get()
         result = []
         for key, i1, length in key_ranges:
-            i2 = None if length is None else i1 + length
+            # Negative i1 counts from the end (like slicing); if such a range
+            # reaches or passes the end, read to the end of the value.
+            if length is None or (i1 < 0 and i1 + length >= 0):
+                i2 = None
+            else:
+                i2 = i1 + length
             full_value = self.get(key)
             result.append(full_value[i1:i2])
         return result
@@ -445,6 +453,9 @@ class LocalStore(ReadableStore, WritableStore, ListableStore):
                     f"Key {key!r} does not exist (for getting partial value)."
                 )
             with p.open("rb") as f:
+                if start < 0:
+                    f.seek(0, 2)
+                    start += f.tell()
                 f.seek(start)
                 result.append(f.read(length))
         return result
@@ -843,11 +854,28 @@ class SftpStore(ReadableStore, WritableStore, ListableStore):
         self, key_ranges: List[tuple[str, int, int | None]]
     ) -> list[bytes]:
         def op(sftp):
-            result = []
-            for key, start, length in key_ranges:
-                with sftp.open(self._key_to_path(key), "rb") as f:
-                    f.seek(start)
-                    result.append(f.read(length))
+            # Group the ranges by key, so that each file is opened only once
+            indices_by_key = {}
+            for i, (key, _start, _length) in enumerate(key_ranges):
+                indices_by_key.setdefault(key, []).append(i)
+            result = [None] * len(key_ranges)
+            for key, indices in indices_by_key.items():
+                p = self._key_to_path(key)
+                with sftp.open(p, "rb") as f:
+                    for i in indices:
+                        _key, start, length = key_ranges[i]
+                        if start < 0:
+                            start += sftp.stat(p).st_size
+                        f.seek(start)
+                        if length is None or length > 32 * 1024:
+                            # Pipeline the reads, instead of doing a round-trip
+                            # for each 32 kB packet, which is slow on
+                            # high-latency links. Prefetch only up to the end
+                            # of the requested range, not the whole file.
+                            prefetch = getattr(f, "prefetch", None)
+                            if prefetch is not None:
+                                prefetch(None if length is None else start + length)
+                        result[i] = f.read(length)
             return result
 
         return self._with_sftp(op)
@@ -1090,8 +1118,12 @@ class ZipStore(ReadableStore, ListableStore):
     def _get_partial_values(
         self, key_ranges: List[tuple[str, int, int | None]]
     ) -> list[bytes]:
-        result = []
-        for key, start, length in key_ranges:
+        # Group the ranges by key, so that each zip entry is opened only once
+        indices_by_key = {}
+        for i, (key, _start, _length) in enumerate(key_ranges):
+            indices_by_key.setdefault(key, []).append(i)
+        result = [None] * len(key_ranges)
+        for key, indices in indices_by_key.items():
             try:
                 info = self._entries[key]
             except KeyError:
@@ -1099,8 +1131,12 @@ class ZipStore(ReadableStore, ListableStore):
                     f"Key {key!r} does not exist (for getting partial value)."
                 ) from None
             with self._zip.open(info) as f:
-                f.seek(start)
-                result.append(f.read(length))
+                for i in indices:
+                    _key, start, length = key_ranges[i]
+                    if start < 0:
+                        start += info.file_size
+                    f.seek(start)
+                    result[i] = f.read(length)
         return result
 
     def _list(self) -> list[str]:

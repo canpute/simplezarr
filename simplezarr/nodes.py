@@ -882,9 +882,8 @@ class ZarrArray(ZarrNode):
 
         # Get the index for this shard, from the cache, or by reading it from the store
         index_array = self._shard_index_cache.get(shard_index, None)
-        shard_bytes = None
         if index_array is None:
-            index_array, shard_bytes = self._load_shard_index(shard_index, path)
+            index_array = self._load_shard_index(shard_index, path)
 
         # Get the entry for the requested chunk
         entry = index_array[local_index]
@@ -896,10 +895,7 @@ class ZarrArray(ZarrNode):
         offset, nbytes = int(entry[0]), int(entry[1])
 
         # Load the encoded bytes for the chunk
-        if shard_bytes is not None:
-            encoded_bytes = shard_bytes[offset : offset + nbytes]
-        else:
-            encoded_bytes = self._store.get_partial_values([(path, offset, nbytes)])[0]
+        encoded_bytes = self._store.get_partial_values([(path, offset, nbytes)])[0]
 
         # Decode the chunk
         _codecs, _types, codecs_reversed, types_reversed = self._get_codecs_resolved()
@@ -907,63 +903,38 @@ class ZarrArray(ZarrNode):
             memoryview(encoded_bytes), codecs_reversed, types_reversed
         )
 
-    def _load_shard_index(self, shard_index, path) -> tuple[np.ndarray, bytes | None]:
+    def _load_shard_index(self, shard_index, path) -> np.ndarray:
         """Read the index of the given shard from the store, and add it to the cache.
 
         For a shard that does not exist in the store, an index in which all
         chunks are missing is cached.
-
-        Returns a tuple of the index array, and (if the whole shard was read)
-        the bytes of the whole shard, otherwise None.
         """
         index_size = sharding.index_encoded_size(
             self._chunks_per_shard, self._sharding.index_codecs
         )
 
-        # Determine what to read. Reading only the index requires knowing
-        # where the index starts, and thus the size of the shard.
-        whole_shard = False
+        # The index is at the start, or (default) at the end of the shard.
+        # A negative start reads a suffix of the value, so the size of the
+        # shard does not need to be known.
         if self._sharding.index_location == "start":
-            key_ranges = [(path, 0, index_size)]
+            key_range = (path, 0, index_size)
         else:
-            size_method = getattr(self._store, "size", None)
-            if callable(size_method):
-                try:
-                    shard_size = size_method(path)
-                except FileNotFoundError:
-                    index_array = self._cache_missing_shard_index(shard_index)
-                    return index_array, None
-                if shard_size < index_size:
-                    raise RuntimeError(
-                        f"Shard {path!r} is too small ({shard_size}) to contain a shard index of {index_size} bytes; the shard seems corrupt."
-                    )
-                key_ranges = [(path, shard_size - index_size, index_size)]
-            else:
-                # Without a size method, the whole shard must be read to find the index
-                whole_shard = True
-                key_ranges = [(path, 0, None)]
+            key_range = (path, -index_size, index_size)
 
         try:
-            shard_parts = self._store.get_partial_values(key_ranges)
+            index_bytes = self._store.get_partial_values([key_range])[0]
         except FileNotFoundError:
-            index_array = self._cache_missing_shard_index(shard_index)
-            return index_array, None
-
-        # Slice out the index
-        shard_bytes = shard_parts[0]
-        if self._sharding.index_location == "start":
-            index_bytes = shard_bytes[:index_size]
-            shard_bytes = None
-        else:
-            index_bytes = shard_bytes[len(shard_bytes) - index_size :]
-            if not whole_shard:
-                shard_bytes = None
+            return self._cache_missing_shard_index(shard_index)
+        if len(index_bytes) < index_size:
+            raise RuntimeError(
+                f"Shard {path!r} is too small to contain a shard index of {index_size} bytes; the shard seems corrupt."
+            )
 
         index_array = sharding.decode_index(
             index_bytes, self._chunks_per_shard, self._sharding.index_codecs
         )
         self._shard_index_cache[shard_index] = index_array
-        return index_array, shard_bytes
+        return index_array
 
     def _cache_missing_shard_index(self, shard_index) -> np.ndarray:
         """Create and cache an index for a shard that is not in the store."""
