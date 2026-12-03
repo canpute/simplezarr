@@ -1221,3 +1221,77 @@ if __name__ == "__main__":
 
     finally:
         teardown_module()
+
+
+# %%%%% Partial reads with negative start (suffix reads), and SFTP read pipelining
+
+
+def test_partial_values_negative_start():
+    # Negative start counts from the end of the value, like Python slicing
+    store = MemoryStore({"a": b"0123456789"})
+    assert store.get_partial_values([("a", -4, 2)]) == [b"67"]
+    assert store.get_partial_values([("a", -3, None)]) == [b"789"]
+    assert store.get_partial_values([("a", 2, 3), ("a", -2, None)]) == [b"234", b"89"]
+
+    # Same for LocalStore
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LocalStore(tmp)
+        store.set("a", b"0123456789")
+        assert store.get_partial_values([("a", -4, 2)]) == [b"67"]
+        assert store.get_partial_values([("a", -3, None)]) == [b"789"]
+        assert store.get_partial_values([("a", 2, 3), ("a", -2, None)]) == [b"234", b"89"]
+
+
+def test_sftp_partial_values_suffix_grouping_prefetch():
+    class RecordingSftpFile(FakeSftpFile):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.prefetch_calls = []
+            self.read_calls = []
+
+        def prefetch(self, file_size=None):
+            self.prefetch_calls.append(file_size)
+
+        def read(self, length=None):
+            self.read_calls.append(length)
+            return super().read(length)
+
+    class RecordingSftpClient(FakeSftpClient):
+        def __init__(self, fields=None):
+            super().__init__(fields)
+            self.open_count = 0
+            self.files = []
+
+        def open(self, path, mode="r"):
+            self.open_count += 1
+            f = RecordingSftpFile(self, path, mode)
+            self.files.append(f)
+            return f
+
+    data = bytes(range(256)) * 1024  # 256 KiB
+    fake = RecordingSftpClient({"shard": data})
+    store = SftpStore("", "/", sftp_client=fake)
+
+    # Suffix read (negative start): the last 100 bytes, without knowing the size
+    assert store.get_partial_values([("shard", -100, 100)]) == [data[-100:]]
+
+    # Ranges on the same key are grouped: the file is opened only once.
+    # Ranges larger than one packet (32 kB) are prefetched, pipelining the
+    # reads up to the end of the requested range (not the whole file).
+    fake.open_count = 0
+    fake.files.clear()
+    res = store.get_partial_values(
+        [("shard", 0, 100000), ("shard", 200000, 40000), ("shard", 5, 10)]
+    )
+    assert fake.open_count == 1
+    assert res == [data[0:100000], data[200000:240000], data[5:15]]
+    f = fake.files[0]
+    assert f.prefetch_calls == [100000, 240000]  # only the two large ranges
+    assert f.read_calls == [100000, 40000, 10]
+
+    # A small range is not prefetched
+    fake.files.clear()
+    assert store.get_partial_values([("shard", 3, 100)]) == [data[3:103]]
+    assert fake.files[0].prefetch_calls == []
