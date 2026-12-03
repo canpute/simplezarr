@@ -1241,7 +1241,10 @@ def test_partial_values_negative_start():
         store.set("a", b"0123456789")
         assert store.get_partial_values([("a", -4, 2)]) == [b"67"]
         assert store.get_partial_values([("a", -3, None)]) == [b"789"]
-        assert store.get_partial_values([("a", 2, 3), ("a", -2, None)]) == [b"234", b"89"]
+        assert store.get_partial_values([("a", 2, 3), ("a", -2, None)]) == [
+            b"234",
+            b"89",
+        ]
 
 
 def test_sftp_partial_values_suffix_grouping_prefetch():
