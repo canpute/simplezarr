@@ -19,8 +19,8 @@ from simplezarr.stores import (
     ZipDirStore,
     RetryStore,
 )
-from simplezarr.stores import _map_sftp_error
-from simplezarr.stores import check_key, check_prefix
+from simplezarr.stores.sftp import _map_sftp_error
+from simplezarr.stores.base import check_key, check_prefix
 from simplezarr.stores import MemoryStore, LocalStore, WrapperStore
 from simplezarr.nodes import open_zarr, ZarrGroup, ZarrArray
 
