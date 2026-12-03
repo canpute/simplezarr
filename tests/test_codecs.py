@@ -354,13 +354,14 @@ def test_blosc_codec():
 
 
 def test_sharding_codec():
-    ShardingCodec = codecsmod.ShardingCodec
-
-    # TODO: implement this once the ShardingCodec is implemented
-
-    with pytest.raises(NotImplementedError):
-        c = ShardingCodec()
-        c.encode(memoryview(b"1234"))
+    # The sharding_indexed codec is not a codec in the codec pipeline, but is
+    # handled at the array level (see simplezarr.sharding), so resolving it
+    # as a codec must fail with a clear error.
+    with pytest.raises(RuntimeError, match="sharding_indexed"):
+        codecsmod.resolve_codecs_from_dicts(
+            [{"name": "sharding_indexed", "configuration": {}}],
+            codecsmod.ArrayType.create((10, 10), "uint16"),
+        )
 
 
 if __name__ == "__main__":
