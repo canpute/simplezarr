@@ -1298,3 +1298,223 @@ def test_sftp_partial_values_suffix_grouping_prefetch():
     fake.files.clear()
     assert store.get_partial_values([("shard", 3, 100)]) == [data[3:103]]
     assert fake.files[0].prefetch_calls == []
+
+
+# %%%%% ZipDirStore over slow/remote stores: partial reads and listing
+
+
+class CountingZipDirStore(ZipDirStore):
+    """A ZipDirStore that counts get() vs get_partial_values() calls."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.get_calls = 0
+        self.pgv_calls = 0
+
+    def get(self, key):
+        self.get_calls += 1
+        return super().get(key)
+
+    def get_partial_values(self, key_ranges):
+        self.pgv_calls += 1
+        return super().get_partial_values(key_ranges)
+
+
+def _zip_blob_from_store(src_store, src_path, zip_key):
+    """Zip the keys under src_path of src_store into one blob."""
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        prefix = src_path + "/"
+        for key in sorted(src_store.dict.keys()):
+            if key.startswith(prefix):
+                zf.writestr(key[len(prefix) :], src_store.dict[key])
+    return buf.getvalue()
+
+
+def test_zipdir_partial_reads_stay_partial():
+    # A sharded zarr inside a zip: reading a chunk must use partial reads
+    # (get_partial_values), never a full-member get() of the shard
+    src = MemoryStore()
+    arr = ZarrArray.create(
+        src,
+        "data.zarr",
+        (8, 8),
+        "uint16",
+        chunk_shape=(2, 2),
+        shard_shape=(4, 4),
+        fill_value=0,
+    )
+    data = np.arange(64, dtype="uint16").reshape(8, 8)
+    for i in range(4):
+        for j in range(4):
+            arr.set_chunk_now((i, j), data[2 * i : 2 * i + 2, 2 * j : 2 * j + 2])
+    blob = _zip_blob_from_store(src, "data.zarr", "data.zarr.zip")
+
+    store = CountingZipDirStore(MemoryStore({"data.zarr.zip": blob}))
+    arr2 = open_zarr(store, "data.zarr.zip")
+    assert arr2.is_sharded
+
+    # Metadata reads use get(); chunk reads must use partial reads only
+    store.get_calls = store.pgv_calls = 0
+    np.testing.assert_array_equal(arr2.get_chunk_now((0, 0)), data[0:2, 0:2])
+    assert store.get_calls == 0
+    assert store.pgv_calls >= 1  # suffix read of the shard index + chunk range
+
+    store.pgv_calls = 0
+    np.testing.assert_array_equal(arr2.get_chunk_now((1, 1)), data[2:4, 2:4])
+    assert store.get_calls == 0
+    assert store.pgv_calls == 1  # index is cached; only the chunk range is read
+
+
+def test_zipdir_list_dir_does_not_open_zips():
+    # Listing a directory must not open the zip files in it (no size() call)
+    src = MemoryStore()
+    ZarrGroup.create(src, "data.zarr", attributes={})
+    blob = _zip_blob_from_store(src, "data.zarr", "data.zarr.zip")
+
+    class SizeCountingStore(MemoryStore):
+        def __init__(self, fields):
+            super().__init__(fields)
+            self.size_calls = 0
+
+        def size(self, key):
+            self.size_calls += 1
+            return super().size(key)
+
+    mem = SizeCountingStore({"data.zarr.zip": blob, "plain.txt": b"hi"})
+    store = ZipDirStore(mem)
+
+    assert store.list_dir("/") == ["data.zarr.zip/", "plain.txt"]
+    assert store.list_dir("sub/") == []
+    assert mem.size_calls == 0  # no zip was opened
+
+    # Listing inside the zip opens it once (and caches it)
+    assert store.list_dir("data.zarr.zip/") == ["data.zarr.zip/zarr.json"]
+    assert mem.size_calls == 1
+    assert store.list_dir("data.zarr.zip/") == ["data.zarr.zip/zarr.json"]
+    assert mem.size_calls == 1
+
+    # And prefix-listing inside the zip works without listing the sub store
+    assert store.list_prefix("data.zarr.zip/") == ["data.zarr.zip/zarr.json"]
+    store.close()
+
+
+def test_wrapper_store_size():
+    # WrapperStore forwards size() to the sub store
+    store = RetryStore(MemoryStore({"a": b"1234"}), base_sleep=0.001)
+    assert store.size("a") == 4
+    with pytest.raises(FileNotFoundError):
+        store.size("doesnotexist")
+
+    # size() is retried on transient errors
+    class FlakySizeStore(FlakyStore):
+        def size(self, key):
+            self._tick("size")
+            return super().size(key)
+
+    flaky = FlakySizeStore(fail_times=2, fields={"a": b"12"})
+    store = RetryStore(flaky, base_sleep=0.001, max_sleep=0.002)
+    assert store.size("a") == 2
+    assert flaky.calls["size"] == 3
+
+    # A wrapper around a store without size() raises AttributeError
+    class NoSizeStore(MemoryStore):
+        size = None
+
+    store = WrapperStore(NoSizeStore())
+    with pytest.raises(AttributeError):
+        store.size("a")
+
+
+def test_zipdir_over_retrystore_over_sftp():
+    # The full stack: ZipDirStore(RetryStore(SftpStore(...))) — the zip size
+    # and partial reads go through the retrying wrapper
+    src = MemoryStore()
+    ZarrGroup.create(src, "data.zarr", attributes={"spam": "ham"})
+    blob = _zip_blob_from_store(src, "data.zarr", "data.zarr.zip")
+
+    fake = FakeSftpClient({"data.zarr.zip": blob})
+    store = ZipDirStore(
+        RetryStore(SftpStore("", "/", sftp_client=fake), base_sleep=0.001)
+    )
+    group = open_zarr(store, "data.zarr.zip")
+    assert group.attributes == {"spam": "ham"}
+    # Partial read inside the zip returns the right bytes
+    full = store.get("data.zarr.zip/zarr.json")
+    assert store.get_partial_values([("data.zarr.zip/zarr.json", 0, 2)]) == [full[:2]]
+    assert store.get_partial_values([("data.zarr.zip/zarr.json", -4, 4)]) == [full[-4:]]
+    store.close()
+
+
+def test_zipstore_stored_fast_path():
+    # Stored (uncompressed) zip members are read as direct ranges of the zip
+    # file, without zipfile re-reading the local header on every access
+    import io
+
+    class CountingStore(MemoryStore):
+        def __init__(self, fields=None):
+            super().__init__(fields)
+            self.pgv = []
+
+        def _get_partial_values(self, key_ranges):
+            self.pgv.extend(key_ranges)
+            return super()._get_partial_values(key_ranges)
+
+    stored_data = bytes(range(256)) * 4  # 1 KiB
+    deflated_data = b"hello world " * 100
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zi = zipfile.ZipInfo("stored.bin")
+        zi.compress_type = zipfile.ZIP_STORED
+        zf.writestr(zi, stored_data)
+        zf.writestr("deflated.bin", deflated_data)
+    blob = buf.getvalue()
+
+    mem = CountingStore({"a.zip": blob})
+    store = ZipStore(mem, "a.zip")
+
+    # Partial read of the stored member: one header parse (30 bytes, cached),
+    # then a direct range at the entry's data offset
+    mem.pgv.clear()
+    assert store.get_partial_values([("stored.bin", 10, 20)]) == [stored_data[10:30]]
+    header_reads = [r for r in mem.pgv if r[2] == 30]
+    data_reads = [r for r in mem.pgv if r[2] != 30]
+    assert len(header_reads) == 1 and header_reads[0][0] == "a.zip"
+    assert len(data_reads) == 1 and data_reads[0] == (
+        "a.zip",
+        store._data_start_cache["stored.bin"] + 10,  # data start + range start
+        20,
+    )
+
+    # The header offset is cached: the next partial read does not re-read it
+    mem.pgv.clear()
+    assert store.get_partial_values([("stored.bin", 100, 5)]) == [stored_data[100:105]]
+    assert mem.pgv == [("a.zip", store._data_start_cache["stored.bin"] + 100, 5)]
+
+    # Full get of the stored member is one direct range (header already cached)
+    mem.pgv.clear()
+    assert store.get("stored.bin") == stored_data
+    assert mem.pgv == [
+        ("a.zip", store._data_start_cache["stored.bin"], len(stored_data))
+    ]
+
+    # Deflated member still works (via zipfile)
+    assert store.get("deflated.bin") == deflated_data
+
+    # Negative start and open-ended length on a stored member
+    assert store.get_partial_values([("stored.bin", -10, 10)]) == [stored_data[-10:]]
+    assert store.get_partial_values([("stored.bin", 5, None)]) == [stored_data[5:]]
+
+    # Deflated members still use zipfile (and support partial reads)
+    assert store.get_partial_values([("deflated.bin", 5, 10)]) == [deflated_data[5:15]]
+
+    # Same via a local zip file path
+    zip_path = zip_tmp_dir / "fastpath.zip"
+    zip_path.write_bytes(blob)
+    store2 = ZipStore(zip_path)
+    assert store2.get("stored.bin") == stored_data
+    assert store2.get_partial_values([("stored.bin", 10, 20)]) == [stored_data[10:30]]
+    store2.close()
+    store.close()
