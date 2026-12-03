@@ -353,32 +353,36 @@ def _write_shard_job(
     If ``merge_with_existing`` is True, the buffered chunks are first merged
     with the shard's existing content on disk (if any): the buffered chunks
     take precedence, and fill-value chunks are erased.
+
+    The whole job runs under the shard key's lock, so it cannot race with a
+    concurrent ``set_chunk_now()`` on a chunk in the same shard.
     """
-    if merge_with_existing:
-        try:
-            shard_bytes = array._store.get(path)
-        except FileNotFoundError:
-            shard_bytes = None
-        if shard_bytes is not None:
-            existing = parse_shard(
-                shard_bytes, array._sharding, array._chunks_per_shard
-            )
-            for local_index in fill_chunks:
-                existing.pop(local_index, None)
-            existing.update(encoded_chunks)
-            encoded_chunks = existing
+    with array._key_lock(path):
+        if merge_with_existing:
+            try:
+                shard_bytes = array._store.get(path)
+            except FileNotFoundError:
+                shard_bytes = None
+            if shard_bytes is not None:
+                existing = parse_shard(
+                    shard_bytes, array._sharding, array._chunks_per_shard
+                )
+                for local_index in fill_chunks:
+                    existing.pop(local_index, None)
+                existing.update(encoded_chunks)
+                encoded_chunks = existing
 
-    shard = assemble_shard(encoded_chunks, array._sharding, array._chunks_per_shard)
-    if shard is None:
-        try:
-            array._store.erase(path)
-        except FileNotFoundError:
-            pass
-    else:
-        array._store.set(path, shard)
+        shard = assemble_shard(encoded_chunks, array._sharding, array._chunks_per_shard)
+        if shard is None:
+            try:
+                array._store.erase(path)
+            except FileNotFoundError:
+                pass
+        else:
+            array._store.set(path, shard)
 
-    # Invalidate the cached index, so that subsequent reads are fresh
-    array._shard_index_cache.pop(shard_index, None)
+        # Invalidate the cached index, so that subsequent reads are fresh
+        array._shard_index_cache.pop(shard_index, None)
 
 
 def _make_aggregate_future(futures: list[Future]) -> Future:
@@ -457,6 +461,7 @@ class ShardBuffer:
                 f"ShardBuffer needs a sharded ZarrArray (created with a shard_shape), got {zarr_array!r}"
             )
         self._array = zarr_array
+        self._lock = threading.Lock()  # guards the buffer dicts below
         self._encoded_chunks = {}  # shard_index -> dict of local_index -> encoded bytes
         self._fill_chunks = {}  # shard_index -> set of local_index (chunks that are fill-value)
         self._chunk_counts = {}  # shard_index -> number of chunks added (stored or fill-value)
@@ -494,29 +499,31 @@ class ShardBuffer:
                 f"Chunk must have shape {array._chunk_shape!r} and dtype {array._dtype!r}, but got {data.shape!r} and {data.dtype!r}"
             )
 
-        # Get the shard that this chunk belongs to
-        shard_index, local_index = split_chunk_index(index, array._chunks_per_shard)
-        encoded_chunks = self._encoded_chunks.setdefault(shard_index, {})
-        fill_chunks = self._fill_chunks.setdefault(shard_index, set())
-        self._chunk_counts.setdefault(shard_index, 0)
+        # Get the shard that this chunk belongs to. The buffer is guarded by
+        # a lock, so that add_chunk() can be called from multiple threads.
+        with self._lock:
+            shard_index, local_index = split_chunk_index(index, array._chunks_per_shard)
+            encoded_chunks = self._encoded_chunks.setdefault(shard_index, {})
+            fill_chunks = self._fill_chunks.setdefault(shard_index, set())
+            self._chunk_counts.setdefault(shard_index, 0)
 
-        # Store the encoded chunk, or mark it as fill-value (not stored)
-        if check_empty and np.all(data == array._fill_value):
-            encoded_chunks.pop(local_index, None)
-            fill_chunks.add(local_index)
-        else:
-            fill_chunks.discard(local_index)
-            codecs, types, _codecs_reversed, _types_reversed = (
-                array._get_codecs_resolved()
-            )
-            encoded_chunks[local_index] = bytes(
-                _encode_with_codecs(data, codecs, types)
-            )
+            # Store the encoded chunk, or mark it as fill-value (not stored)
+            if check_empty and np.all(data == array._fill_value):
+                encoded_chunks.pop(local_index, None)
+                fill_chunks.add(local_index)
+            else:
+                fill_chunks.discard(local_index)
+                codecs, types, _codecs_reversed, _types_reversed = (
+                    array._get_codecs_resolved()
+                )
+                encoded_chunks[local_index] = bytes(
+                    _encode_with_codecs(data, codecs, types)
+                )
 
-        # Write the shard when all its chunks are added
-        self._chunk_counts[shard_index] += 1
-        if self._chunk_counts[shard_index] == self._nchunks_in_shard(shard_index):
-            self._submit_write(shard_index, merge_with_existing=False)
+            # Write the shard when all its chunks are added
+            self._chunk_counts[shard_index] += 1
+            if self._chunk_counts[shard_index] == self._nchunks_in_shard(shard_index):
+                self._submit_write(shard_index, merge_with_existing=False)
 
     def flush_soon(self) -> Future:
         """Start writing the shards that are not complete, and return a Future.
@@ -531,11 +538,12 @@ class ShardBuffer:
         shard writes have finished (including writes submitted earlier,
         when shards became complete), holding the first error, if any.
         """
-        for shard_index in list(self._encoded_chunks.keys()):
-            if self._encoded_chunks[shard_index] or self._fill_chunks[shard_index]:
-                self._submit_write(shard_index, merge_with_existing=True)
-            else:
-                self._pop_shard(shard_index)
+        with self._lock:
+            for shard_index in list(self._encoded_chunks.keys()):
+                if self._encoded_chunks[shard_index] or self._fill_chunks[shard_index]:
+                    self._submit_write(shard_index, merge_with_existing=True)
+                else:
+                    self._pop_shard(shard_index)
 
         return _make_aggregate_future([fut for fut, _ in self._pending])
 

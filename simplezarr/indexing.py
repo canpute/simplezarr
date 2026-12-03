@@ -247,23 +247,26 @@ def write_chunk(
 ):
     """Function to run in the executor to write a chunk."""
     try:
-        is_full_chunk = (
-            all(s.start == 0 for s in chunk_slices)
-            and tuple(s.stop for s in chunk_slices) == zarr_array.chunk_shape
-        )
-        if isinstance(array_or_scalar, (float, int)):
-            sub_data = array_or_scalar
-            is_full_chunk = False
-        else:
-            sub_data = array_or_scalar[*array_slices].astype(
-                zarr_array.dtype, copy=False
+        # Lock the chunk's store key (the shard's key if sharded), so that
+        # concurrent partial writes to the same chunk do not lose updates.
+        with zarr_array.write_lock(chunk_index):
+            is_full_chunk = (
+                all(s.start == 0 for s in chunk_slices)
+                and tuple(s.stop for s in chunk_slices) == zarr_array.chunk_shape
             )
-        if is_full_chunk:
-            data = sub_data
-        else:
-            data = zarr_array.get_chunk_now(chunk_index).copy()
-            data[*chunk_slices] = sub_data
-        zarr_array.set_chunk_now(chunk_index, data, check_empty=True)
+            if isinstance(array_or_scalar, (float, int)):
+                sub_data = array_or_scalar
+                is_full_chunk = False
+            else:
+                sub_data = array_or_scalar[*array_slices].astype(
+                    zarr_array.dtype, copy=False
+                )
+            if is_full_chunk:
+                data = sub_data
+            else:
+                data = zarr_array.get_chunk_now(chunk_index).copy()
+                data[*chunk_slices] = sub_data
+            zarr_array.set_chunk_now(chunk_index, data, check_empty=True)
     except Exception as err:
         aggregator.set_exception(err)
     else:
