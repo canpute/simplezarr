@@ -2,7 +2,9 @@ from __future__ import annotations  # Using class names for types without Ruff F
 
 import json
 import math
+import threading
 from concurrent.futures import Future
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -666,6 +668,11 @@ class ZarrArray(ZarrNode):
 
         self._codecs_resolved = None  # resolved and cached when first used
 
+        # Per-store-key locks, to serialize read-modify-write cycles on the
+        # same store key across threads (see write_lock()).
+        self._key_locks = {}  # key => [RLock, refcount]
+        self._key_locks_meta = threading.Lock()
+
         # Parse optional fields
 
         self._attributes = meta.get("attributes", {})
@@ -981,6 +988,47 @@ class ZarrArray(ZarrNode):
         """
         return executor.submit(self.get_chunk_now, index)
 
+    def write_lock(self, index: tuple[int, ...]):
+        """Context manager that locks the store key of the given chunk index.
+
+        Use this around a read-modify-write cycle on a chunk, so that
+        concurrent writes to the same chunk (or, for a sharded array, to the
+        same shard) do not lose updates.
+
+        For an unsharded array this locks the chunk's own key; for a sharded
+        array it locks the key of the shard that the chunk belongs to.
+        Writes to different keys are not blocked by each other.
+        """
+        return self._key_lock(self._key_for_chunk_index(index))
+
+    def _key_for_chunk_index(self, index: tuple[int, ...]) -> str:
+        """The store key that the given chunk index is stored under."""
+        if self._sharding is not None:
+            index, _local_index = sharding.split_chunk_index(
+                index, self._chunks_per_shard
+            )
+        return self._chunk_path(index)
+
+    @contextmanager
+    def _key_lock(self, path: str):
+        # the refcount makes sure an entry is only removed when no thread holds or waits
+        # for its lock. The lock is an RLock, so a thread that already holds it can
+        # re-enter (e.g. when ``set_chunk_now()`` is called while ``write_lock()`` is held).
+        with self._key_locks_meta:
+            entry = self._key_locks.get(path)
+            if entry is None:
+                entry = self._key_locks[path] = [threading.RLock(), 0]
+            entry[1] += 1
+            lock = entry[0]
+        try:
+            with lock:
+                yield
+        finally:
+            with self._key_locks_meta:
+                entry[1] -= 1
+                if entry[1] == 0 and self._key_locks.get(path) is entry:
+                    del self._key_locks[path]
+
     def set_chunk_now(self, index, data, check_empty=True) -> None:
         """Write a chunk to the store.
 
@@ -1042,41 +1090,45 @@ class ZarrArray(ZarrNode):
         )
         path = self._chunk_path(shard_index)
 
-        # Read the current shard, if present
-        try:
-            shard_bytes = self._store.get(path)
-        except FileNotFoundError:
-            shard_bytes = None
-        if shard_bytes is None:
-            encoded_chunks = {}
-        else:
-            encoded_chunks = sharding.parse_shard(
-                shard_bytes, self._sharding, self._chunks_per_shard
-            )
-
-        # Add the encoded chunk (or remove it if it is all fill-value)
-        if check_empty and np.all(data == self._fill_value):
-            encoded_chunks.pop(local_index, None)
-        else:
-            codecs, types, _codecs_reversed, _types_reversed = (
-                self._get_codecs_resolved()
-            )
-            encoded_chunks[local_index] = bytes(
-                _encode_with_codecs(data, codecs, types)
-            )
-
-        # Write the shard back (or remove it if it has no chunks left)
-        shard = sharding.assemble_shard(
-            encoded_chunks, self._sharding, self._chunks_per_shard
-        )
-        self._shard_index_cache.pop(shard_index, None)
-        if shard is None:
+        # Lock the shard's key, so that concurrent writes to chunks in the
+        # same shard (or a ShardBuffer flush merging into it) do not race
+        # on this read-modify-write of the whole shard.
+        with self._key_lock(path):
+            # Read the current shard, if present
             try:
-                self._store.erase(path)
+                shard_bytes = self._store.get(path)
             except FileNotFoundError:
-                pass
-        else:
-            self._store.set(path, shard)
+                shard_bytes = None
+            if shard_bytes is None:
+                encoded_chunks = {}
+            else:
+                encoded_chunks = sharding.parse_shard(
+                    shard_bytes, self._sharding, self._chunks_per_shard
+                )
+
+            # Add the encoded chunk (or remove it if it is all fill-value)
+            if check_empty and np.all(data == self._fill_value):
+                encoded_chunks.pop(local_index, None)
+            else:
+                codecs, types, _codecs_reversed, _types_reversed = (
+                    self._get_codecs_resolved()
+                )
+                encoded_chunks[local_index] = bytes(
+                    _encode_with_codecs(data, codecs, types)
+                )
+
+            # Write the shard back (or remove it if it has no chunks left)
+            shard = sharding.assemble_shard(
+                encoded_chunks, self._sharding, self._chunks_per_shard
+            )
+            self._shard_index_cache.pop(shard_index, None)
+            if shard is None:
+                try:
+                    self._store.erase(path)
+                except FileNotFoundError:
+                    pass
+            else:
+                self._store.set(path, shard)
 
     def set_chunk_soon(self, index, data) -> Future[None]:
         """Write a chunk and return a ``concurrent.futures.Future``.
