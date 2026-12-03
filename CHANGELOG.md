@@ -13,6 +13,23 @@ Possible sections in each release:
 * Security: in case of vulnerabilities.
 
 
+## [1.4.0](https://github.com/almarklein/simplezarr/releases/tag/1.4.0) - 03-12-2026
+
+This release adds support for sharding and zipping, also over remote connections!
+
+### What's Changed
+
+* Implement ZipStore and ZipDirStore by @almarklein in https://github.com/canpute/simplezarr/pull/67
+* Add support for sharding by @almarklein in https://github.com/canpute/simplezarr/pull/68
+* Much faster sharding over sftp by @almarklein in https://github.com/canpute/simplezarr/pull/69
+* Faster zip over slow connection by @almarklein in https://github.com/canpute/simplezarr/pull/70
+* Refactor stores over multiple files by @almarklein in https://github.com/canpute/simplezarr/pull/71
+* Add utility to shard / unshard a zarr array in-place by @almarklein in https://github.com/canpute/simplezarr/pull/72
+* Implement locks to prevent race conditions by @almarklein in https://github.com/canpute/simplezarr/pull/73
+
+**Full Changelog**: https://github.com/canpute/simplezarr/compare/v1.3.0...1.4.0
+
+
 ## [1.3.0](https://github.com/almarklein/simplezarr/releases/tag/1.3.0) - 20-11-2026
 
 ### What's Changed
