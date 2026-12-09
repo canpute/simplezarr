@@ -425,7 +425,7 @@ def test_chunk_caching():
     for chunk in chunks:
         assert chunk in list(pool.iter_chunks())
 
-    # Getting one resuses it
+    # Getting one reuses it
     chunk1a = pool.get_chunk(0, (0, 0))
     assert chunk1a is chunk1
     assert chunk1.refs
