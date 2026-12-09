@@ -332,7 +332,7 @@ def test_chunk_pool_handlers_async_load():
     events.clear()
     pool.enable_async_load_handlers("none")
 
-    # Asyncio, iwth async enables
+    # Asyncio, with async enables
 
     async def main2():
         pool.enable_async_load_handlers("asyncio")

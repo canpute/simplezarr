@@ -334,7 +334,7 @@ def create_scale_infos_from_ome_zarr_group(
 
 
 def _apply_transforms(scale, translation, transforms):
-    """Apply additional (gloabal) transforms to the scale and translation."""
+    """Apply additional (global) transforms to the scale and translation."""
     for global_type, global_value in transforms.items():
         if global_type == "scale":
             scale = [s1 * s2 for s1, s2 in zip(scale, global_value, strict=True)]

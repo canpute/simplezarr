@@ -438,7 +438,7 @@ class ZarrArray(ZarrNode):
                 using ``{"name": "bytes", "configuration": {"endian": "little"}}``
                 and ``{"name": "zstd", "configuration": {"level": 7, "checksum": True}}``.
             dimension_names : tuple[str]
-                The names of the dimensions. Optional. The number of names must match the legth of the ``shape``.
+                The names of the dimensions. Optional. The number of names must match the length of the ``shape``.
             attributes : dict
                 Additional metadata.
         """

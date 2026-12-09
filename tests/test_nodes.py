@@ -551,7 +551,7 @@ def test_zarr_replicate_hardcoded_store():
 
 
 def test_zarr_create_array():
-    # Create array with ramdom data, store, read back, verify
+    # Create array with random data, store, read back, verify
     s = MemoryStore()
 
     a1 = np.random.uniform(size=(50, 50, 50))

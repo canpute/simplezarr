@@ -107,7 +107,7 @@ class ArrayType(np.ndarray):
 
 
 def is_byte_like(value):
-    """Get whether the given value is byte-like in the contex of simplezarr.codecs: a 1D memoryview with format 'B'."""
+    """Get whether the given value is byte-like in the context of simplezarr.codecs: a 1D memoryview with format 'B'."""
     return isinstance(value, memoryview) and value.ndim == 1 and value.format == "B"
 
 
@@ -383,7 +383,7 @@ class BytesCodec(BaseCodec):
     kind = "a->b"
 
     def encode(self, value: ndarray) -> memoryview:
-        # First flatten, a copy is only made if needed. Keep dtype, or byteswap wont work correctly!
+        # First flatten, a copy is only made if needed. Keep dtype, or byteswap won't work correctly!
         flat = np.ravel(value, order="C")
 
         # Swap byteorder if necessary

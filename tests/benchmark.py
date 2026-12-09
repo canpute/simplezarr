@@ -3,7 +3,7 @@ Read speed benchmark.
 
 Note that the times depend a bit on the order in which they are run.
 Regardless, the trend is consistent: simplezarr is 10-20% faster than
-zarr-python, and paralel reads yields an approximate 5x speedup (local
+zarr-python, and parallel reads yields an approximate 5x speedup (local
 filesystem).
 """
 
