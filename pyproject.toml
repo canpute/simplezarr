@@ -55,3 +55,10 @@ exclude_also = [
     "raise AssertionError",
     "if __name__ == .__main__.:",
 ]
+
+[tool.codespell]
+# Ref: https://github.com/codespell-project/codespell#using-a-config-file
+skip = '.git,.gitignore,.gitattributes'
+check-hidden = true
+# ignore-regex = ''
+# ignore-words-list = ''
