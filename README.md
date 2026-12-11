@@ -19,7 +19,7 @@ The core is simple, easy to follow, and gives predictable performance.
 Extra functionality is provided as functions and classes that are provided in `simplezarr.utils`.
 This keeps the lib light, and easy to adopt in a wide variety of use cases.
 
-The Zarr 3.1 spec is fully implemented, except for sharding. The core has 100% test coverage.
+The Zarr 3.1 spec is fully implemented. The core has 100% test coverage.
 
 Also supports reading and writing multiscale OME-Zarr pyramids - and it's fast!
 
