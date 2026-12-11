@@ -366,7 +366,7 @@ def test_indexing_write1():
     assert a.min() == 7
     assert a.max() == 7
 
-    # Write accross chunks
+    # Write across chunks
     arr[26:34, 18:26].set_now(200)
 
     a = arr[26:34, 18:26].get_now()
@@ -435,7 +435,7 @@ def test_indexing_write2():
     a = arr[12:16, 8:12].get_now()
     assert np.all(a == ref)
 
-    # Write accross chunk
+    # Write across chunk
     arr[19:23, 19:23].set_now(ref)
     a = arr[19:23, 19:23].get_now()
     assert np.all(a == ref)
